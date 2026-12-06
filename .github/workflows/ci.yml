@@ -52,6 +52,8 @@ jobs:
           cache: npm
       - run: npm ci
       # プロダクトのビルドや言語の準備（Flutter・Python など）は、ここに足す
+      # 書き出しの試験に ffmpeg が要る（ubuntu-latest のイメージには無い）
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: npm test
 
   # CI の結果は、このジョブ 1 つで見る（リリースの関所や PR の必須チェックを作るときも、これだけを指す）。ジョブや matrix を増やしても、見る側を直さなくてよい。
