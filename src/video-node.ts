@@ -49,7 +49,8 @@ class FfmpegVideoSource implements VideoSource {
   private baseFrame = 0
   /** 今の流れで取り出したコマの数。 */
   private emitted = 0
-  private pending: Buffer = Buffer.alloc(0)
+  private chunks: Buffer[] = []
+  private pendingBytes = 0
   private ended = false
   private canvas?: Canvas
   private ctx?: SKRSContext2D
@@ -105,7 +106,8 @@ class FfmpegVideoSource implements VideoSource {
     this.stopChild()
     this.baseFrame = Math.floor(from * this.fps + 1e-4)
     this.emitted = 0
-    this.pending = Buffer.alloc(0)
+    this.chunks = []
+    this.pendingBytes = 0
     this.ended = false
     this.streamError = undefined
     this.outW = w
@@ -137,7 +139,8 @@ class FfmpegVideoSource implements VideoSource {
     })
     child.stdout?.on('data', (c: Buffer) => {
       if (!alive()) return
-      this.pending = this.pending.length === 0 ? c : Buffer.concat([this.pending, c])
+      this.chunks.push(c)
+      this.pendingBytes += c.length
       this.flush()
     })
     child.stdout?.on('end', () => {
@@ -167,7 +170,7 @@ class FfmpegVideoSource implements VideoSource {
     this.waiters = []
     for (const w of rest) {
       if (this.streamError) w.fail(this.streamError)
-      else if (this.pending.length >= w.need || this.ended) w.ok()
+      else if (this.pendingBytes >= w.need || this.ended) w.ok()
       else this.waiters.push(w)
     }
   }
@@ -175,13 +178,27 @@ class FfmpegVideoSource implements VideoSource {
   /** stdout から 1 コマ分（outW×outH×4 バイト）を読み、内部の canvas に載せる。 */
   private async readFrame(): Promise<boolean> {
     const need = this.outW * this.outH * 4
-    while (this.pending.length < need && !this.ended) {
+    while (this.pendingBytes < need && !this.ended) {
       await new Promise<void>((ok, fail) => this.waiters.push({ need, ok, fail }))
     }
     if (this.streamError) throw this.streamError
-    if (this.pending.length < need) return false
-    const frame = this.pending.subarray(0, need)
-    this.pending = this.pending.subarray(need)
+    if (this.pendingBytes < need) return false
+    // 受け取った断片をそのまま 1 コマへ写す。`pending` へ毎回 concat すると、
+    // 1 コマが数 MB の動画では受け取り全体が二乗の時間になる。
+    const frame = Buffer.allocUnsafe(need)
+    let rest = need
+    let at = 0
+    while (rest > 0) {
+      const head = this.chunks[0]
+      if (!head) return false
+      const take = Math.min(rest, head.length)
+      head.copy(frame, at, 0, take)
+      if (take === head.length) this.chunks.shift()
+      else this.chunks[0] = head.subarray(take)
+      this.pendingBytes -= take
+      at += take
+      rest -= take
+    }
     if (!this.canvas || this.canvas.width !== this.outW || this.canvas.height !== this.outH) {
       this.canvas = createCanvas(this.outW, this.outH)
       this.ctx = this.canvas.getContext('2d')
