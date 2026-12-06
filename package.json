@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
-  "description": "コードで場面を組み、ブラウザーのプレビューと Node（Skia）の書き出しで同じ見た目の動画を作るライブラリ",
+  "description": "Write video scenes in code; preview in the browser and render to MP4 in Node from the same Canvas2D drawing code",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
