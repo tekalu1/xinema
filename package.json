@@ -1,8 +1,9 @@
 {
-  "name": "render-lib",
+  "name": "xinema",
   "version": "0.0.0",
   "private": true,
-  "description": "コードで場面を組み、画面のプレビューと同じ見た目で動画に書き出すライブラリ（仮の名前）",
+  "license": "MIT",
+  "description": "コードで場面を組み、ブラウザーのプレビューと Node（Skia）の書き出しで同じ見た目の動画を作るライブラリ",
   "type": "module",
   "scripts": {
     "prepare": "node scripts/enable-git-hooks.cjs",
