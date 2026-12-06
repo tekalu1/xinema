@@ -45,4 +45,4 @@ export type { MixedAudio, MixOptions, RenderAudioOptions } from './export-audio.
 
 export { loadAssets, drawFrame, prepareFrame }
 export { renderVideo, joinChunks } from './export.ts'
-export type { RenderVideoOptions, Encoder } from './export.ts'
+export type { RenderVideoOptions, JoinChunksOptions, Encoder } from './export.ts'

@@ -42,6 +42,7 @@ class FfmpegVideoSource implements VideoSource {
   private readonly src: string
   private readonly fps: number
   private child?: ChildProcess
+  private readonly children = new Set<ChildProcess>()
   private outW = 0
   private outH = 0
   /** 今の流れの始めに相当する、元の動画のコマ番号。 */
@@ -121,11 +122,13 @@ class FfmpegVideoSource implements VideoSource {
     ]
     const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] })
     this.child = child
+    this.children.add(child)
     activeFfmpeg++
     // この流れが今も有効か（開き直した後の古いイベントを捨てる）
     const alive = () => this.child === child
     child.once('close', () => {
       activeFfmpeg--
+      this.children.delete(child)
     })
     let errText = ''
     child.stderr?.on('data', (c: Buffer) => {
@@ -198,10 +201,27 @@ class FfmpegVideoSource implements VideoSource {
     c.kill('SIGKILL')
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true
+    const alive = [...this.children]
     this.stopChild()
+    for (const c of alive) {
+      if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL')
+    }
     for (const w of this.waiters.splice(0)) w.ok()
+    await Promise.all(
+      alive.map((c) => {
+        if (c.exitCode !== null || c.signalCode !== null) return Promise.resolve()
+        return new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000)
+          timer.unref()
+          c.once('close', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }),
+    )
   }
 }
 

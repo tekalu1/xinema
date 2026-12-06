@@ -11,6 +11,7 @@ import { loadAssets, nodePlatform } from '../src/node.ts'
 import { makeScene, sampleProps } from './helpers/scene.ts'
 import { bgPng, scan, shoot, shotFromPng, ssim } from './helpers/pixels.ts'
 import { findChrome, ROOT, runInChrome, type Served } from './helpers/chrome.ts'
+import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo } from './helpers/video.ts'
 
 const FONT = join(ROOT, 'tests', 'fixtures', 'XinemaTestSans-Black.ttf')
 const SEEK_FRAMES = [20, 160, 299]
@@ -26,7 +27,7 @@ const solidPng = (color: string): Buffer => {
 
 // ページの中の道具。小さい場面（64×36・30fps）で、左半分を props.color で塗る。
 const PRELUDE = `
-import { composition, rect, image } from '/src/index.ts'
+import { composition, rect, image, video } from '/src/index.ts'
 import { createPlayer } from '/src/browser.ts'
 export const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 export const busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms); }
@@ -39,12 +40,12 @@ export const small = (duration) => composition({
 export const newCanvas = (comp) => { const c = document.createElement('canvas'); c.width = comp.width; c.height = comp.height; return c }
 export const pixel = (canvas, x, y) => Array.from(canvas.getContext('2d').getImageData(x, y, 1, 1).data)
 export const until = async (fn, ms) => { const t = performance.now(); while (performance.now() - t < ms) { if (fn()) return true; await wait(20) } return false }
-export { composition, rect, image, createPlayer }
+export { composition, rect, image, video, createPlayer }
 `
 
 const PLAYER_PAGE = `<!doctype html><meta charset="utf-8"><title>xinema player</title>
 <script type="module">
-import { wait, post, small, newCanvas, pixel, until, composition, image, createPlayer } from '/prelude.js'
+import { wait, post, small, newCanvas, pixel, until, composition, image, video, createPlayer } from '/prelude.js'
 import { makeScene, sampleProps } from '/tests/helpers/scene.ts'
 const result = {}
 try {
@@ -150,6 +151,90 @@ try {
     pl.destroy(); const n = log.length; await wait(200)
     result.early = { early, advanced: log.length > 1, afterDestroy: log.length - n }
   }
+  // 動画の背景: seek(5 / 15 / 25) で赤・緑・青が描かれ、destroy で <video> が片づく
+  if (new URLSearchParams(location.search).get('video') === '1') {
+    const comp = composition({ width: 64, height: 48, fps: 10, duration: 30, render: () => video('/clip.mp4') })
+    const canvas = newCanvas(comp)
+    const pl = createPlayer(canvas, comp, {})
+    await pl.ready
+    const seekAndRead = async (f) => {
+      const done = new Promise((r) => {
+        const off = pl.on('frame', (drawn) => { if (drawn === f) { off(); r() } })
+      })
+      pl.seek(f)
+      await done
+      return pixel(canvas, 32, 24)
+    }
+    const frames = {
+      5: await seekAndRead(5),
+      15: await seekAndRead(15),
+      25: await seekAndRead(25),
+    }
+    const videosBefore = document.querySelectorAll('video').length
+    pl.destroy()
+    await wait(50)
+    const videosAfter = document.querySelectorAll('video').length
+    result.videoSeek = { failures: pl.failures.length, frames, videosBefore, videosAfter }
+  }
+  // 再生機の音: play / pause / seek / playbackRate / setProps / loop の戻り / ended
+  {
+    const makeMock = (calls, id) => {
+      let playing = false
+      return {
+        start(f = 0) { playing = true; calls.push([id, 'start', f]) },
+        stop() { playing = false; calls.push([id, 'stop']) },
+        seek(f) { calls.push([id, 'seek', f, playing]) },
+        get playing() { return playing },
+        failures: [],
+      }
+    }
+    const calls = []
+    let seqId = 0
+    const comp = small(60)
+    const pl = createPlayer(newCanvas(comp), comp, { color: '#ff0000' }, {
+      audio: (_c, p) => makeMock(calls, 'a' + (++seqId) + ':' + p.color),
+    })
+    await pl.ready
+    pl.play()
+    pl.seek(5)
+    pl.pause()
+    pl.seek(8)
+    pl.play()
+    pl.playbackRate = 2
+    const afterRate2 = calls.length
+    pl.playbackRate = 1
+    await pl.setProps({ color: '#00ff00' })
+    pl.destroy()
+
+    // loop の戻り: 最後から最初に戻るときに seek が呼ばれる
+    const loopCalls = []
+    const loopFrames = []
+    const shortComp = small(10)
+    const plLoop = createPlayer(newCanvas(shortComp), shortComp, { color: '#ff0000' }, {
+      loop: true,
+      audio: () => makeMock(loopCalls, 'loop'),
+    })
+    plLoop.on('frame', (f) => loopFrames.push(f))
+    await plLoop.ready
+    plLoop.play()
+    await wait(1100)
+    plLoop.pause()
+    plLoop.destroy()
+
+    // ended: ループ無しで最後まで行くと stop が呼ばれる
+    const endCalls = []
+    const plEnd = createPlayer(newCanvas(shortComp), shortComp, { color: '#ff0000' }, {
+      audio: () => makeMock(endCalls, 'end'),
+    })
+    let ended = false
+    plEnd.on('ended', () => { ended = true })
+    await plEnd.ready
+    plEnd.play()
+    await until(() => ended, 3000)
+    plEnd.destroy()
+
+    result.audio = { calls, afterRate2, loopCalls, loopFrames, endCalls, ended }
+  }
 } catch (e) { result.error = String((e && e.stack) || e) }
 await post(result)
 </script>`
@@ -166,9 +251,19 @@ type PlayerResult = {
   setProps: { seen: number[][]; frame: number; duration: number; white: number[] }
   setPropsImage: { a: number[]; b: number[]; failures: number }
   early: { early: { playing: boolean; drawn: number }; advanced: boolean; afterDestroy: number }
+  videoSeek?: { failures: number; frames: Record<string, number[]>; videosBefore: number; videosAfter: number }
+  audio: {
+    calls: unknown[][]
+    afterRate2: number
+    loopCalls: unknown[][]
+    loopFrames: number[]
+    endCalls: unknown[][]
+    ended: boolean
+  }
 }
 
 const chrome = findChrome()
+const ff = hasFfmpeg()
 const skip = chrome ? false : 'Chrome が見つからない'
 
 let dir: string | undefined
@@ -187,7 +282,16 @@ const getResult = (): Promise<PlayerResult> =>
       '/blue.png': { type: 'image/png', body: solidPng('#0000ff') },
       '/slow.png': { type: 'image/png', body: solidPng('#00ff00') },
     }
-    return runInChrome<PlayerResult>(chrome as string, { page: PLAYER_PAGE, files })
+    if (ff) {
+      const clipPath = join(dir, 'clip.mp4')
+      await makeColorVideo(clipPath)
+      files['/clip.mp4'] = { type: 'video/mp4', body: await readFile(clipPath) }
+    }
+    return runInChrome<PlayerResult>(chrome as string, {
+      page: PLAYER_PAGE,
+      path: ff ? '/?video=1' : '/',
+      files,
+    })
   })())
 
 after(async () => {
@@ -287,6 +391,62 @@ test('素材の読み込み中の play() は、読み終わってから進み、
   assert.equal(e.afterDestroy, 0, 'destroy の後にも描いた')
 })
 
+test('再生機（Chrome）で動画の背景のコマへ seek すると、そのコマの色になり、destroy で片づく', { skip: !ff ? 'ffmpeg が見つからない' : skip, timeout }, async () => {
+  const { videoSeek: v, error } = await getResult()
+  assert.equal(error, undefined, error)
+  assert.ok(v, 'videoSeek の結果が無い')
+  assert.equal(v.failures, 0)
+  const [r5, g5, b5] = v.frames['5']!
+  const [r15, g15, b15] = v.frames['15']!
+  const [r25, g25, b25] = v.frames['25']!
+  assert.ok(isRed(r5!, g5!, b5!), `コマ 5: 赤のはずが (${r5},${g5},${b5})`)
+  assert.ok(isGreen(r15!, g15!, b15!), `コマ 15: 緑のはずが (${r15},${g15},${b15})`)
+  assert.ok(isBlue(r25!, g25!, b25!), `コマ 25: 青のはずが (${r25},${g25},${b25})`)
+  assert.ok(v.videosBefore >= 1, '<video> が作られていない')
+  assert.equal(v.videosAfter, 0, 'destroy 後に <video> が残っている')
+})
+
+test('再生機の音: play・pause・seek・playbackRate・setProps・loop の戻り・ended で正しいコマが渡る', { skip, timeout }, async () => {
+  const { audio: a, error } = await getResult()
+  assert.equal(error, undefined, error)
+  // ready 時の初期 seek(0) → play → start(0) → seek(5, playing=true) → pause → stop → seek(8, playing=false) → play → start(8) → playbackRate=2 → stop
+  assert.deepEqual(a.calls.slice(0, a.afterRate2), [
+    ['a1:#ff0000', 'seek', 0, false],
+    ['a1:#ff0000', 'start', 0],
+    ['a1:#ff0000', 'seek', 5, true],
+    ['a1:#ff0000', 'stop'],
+    ['a1:#ff0000', 'seek', 8, false],
+    ['a1:#ff0000', 'start', 8],
+    ['a1:#ff0000', 'stop'],
+  ])
+  // playbackRate=1 で再開 → setProps で古い音が止まり新しい音が start → destroy で stop
+  const rest = a.calls.slice(a.afterRate2)
+  assert.equal(rest[0]?.[0], 'a1:#ff0000')
+  assert.equal(rest[0]?.[1], 'start')
+  assert.deepEqual(rest[1], ['a1:#ff0000', 'stop'])
+  assert.equal(rest[2]?.[0], 'a2:#00ff00')
+  assert.equal(rest[2]?.[1], 'start')
+  assert.deepEqual(rest[3], ['a2:#00ff00', 'stop'])
+
+  // loop の戻り: 周回ごとに seek(next, playing=true) が呼ばれる
+  const loopSeeks = a.loopCalls.filter((c) => c[1] === 'seek' && c[3] === true)
+  const frameWraps = a.loopFrames.filter((f, i) => i > 0 && f < (a.loopFrames[i - 1] as number)).length
+  assert.ok(loopSeeks.length >= 2, `loop の戻りの seek 回数が足りない (${loopSeeks.length})`)
+  assert.ok(Math.abs(loopSeeks.length - frameWraps) <= 1, `loop seek ${loopSeeks.length} vs frame wraps ${frameWraps}`)
+  for (const s of loopSeeks) {
+    const f = s[2] as number
+    assert.ok(Number.isInteger(f) && f >= 0 && f < 10, `loop の戻りのコマが範囲外 (${f})`)
+  }
+
+  // ended: 再生開始したあと、終了で stop が呼ばれる
+  assert.equal(a.ended, true)
+  assert.deepEqual(a.endCalls.slice(0, 3), [
+    ['end', 'seek', 0, false],
+    ['end', 'start', 0],
+    ['end', 'stop'],
+  ])
+})
+
 // --- React の <Preview> ---
 
 const REACT_ENTRY = `
@@ -306,7 +466,18 @@ try {
   const host = document.createElement('div'); document.body.append(host)
   const root = createRoot(host)
   const ref = createRef()
-  const show = (color) => root.render(<StrictMode><Preview ref={ref} comp={comp} props={{ color }} autoPlay loop /></StrictMode>)
+  const audioLog = []
+  const audioFactory = (_c, p) => {
+    let playing = false
+    return {
+      start(f = 0) { playing = true; audioLog.push(['start', p.color, f]) },
+      stop() { playing = false; audioLog.push(['stop', p.color]) },
+      seek(f) { audioLog.push(['seek', p.color, f, playing]) },
+      get playing() { return playing },
+      failures: [],
+    }
+  }
+  const show = (color) => root.render(<StrictMode><Preview ref={ref} comp={comp} props={{ color }} audio={audioFactory} autoPlay loop /></StrictMode>)
   show('#ff0000')
   await until(() => ref.current !== null, 2000)
   await ref.current.ready
@@ -325,6 +496,7 @@ try {
   await wait(100)
   const n = renders; await wait(400)
   result.afterUnmount = { drawn: renders - n, ref: ref.current }
+  result.audioLog = audioLog
 } catch (e) { result.error = String((e && e.stack) || e) }
 await post(result)
 `
@@ -348,6 +520,7 @@ test('<Preview>: 描ける・props を替えると描き直す・外すと止ま
     seekFrame: number
     recolored: boolean
     afterUnmount: { drawn: number; ref: unknown }
+    audioLog: unknown[][]
   }>(chrome as string, {
     page: '<!doctype html><meta charset="utf-8"><script type="module" src="/bundle.js"></script>',
     files: { '/bundle.js': { type: 'text/javascript', body: code } },
@@ -363,4 +536,8 @@ test('<Preview>: 描ける・props を替えると描き直す・外すと止ま
   assert.ok(got.recolored, 'props を替えても描き直されない')
   assert.equal(got.afterUnmount.drawn, 0, '外したあとも描いている')
   assert.equal(got.afterUnmount.ref, null)
+  assert.ok(got.audioLog.some((e) => e[0] === 'start' && e[1] === '#ff0000'), 'autoPlay で start が呼ばれていない')
+  assert.ok(got.audioLog.some((e) => e[0] === 'seek' && e[2] === 100), 'seek(100) が音に届いていない')
+  assert.ok(got.audioLog.some((e) => e[0] === 'start' && e[1] === '#0000ff'), 'props 差し替え後の play で新しい音が鳴っていない')
+  assert.equal(got.audioLog[got.audioLog.length - 1]?.[0], 'stop', 'unmount で音が止まっていない')
 })

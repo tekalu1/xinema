@@ -6,9 +6,12 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { composition, rect, text, seq, image } from '../src/index.ts'
-import { renderVideo, joinChunks } from '../src/node.ts'
+import { composition, rect, text, seq, image, sound, video } from '../src/index.ts'
+import { loadAssets, nodePlatform, prepareFrame, renderVideo, joinChunks } from '../src/node.ts'
+import { activeFfmpegProcesses } from '../src/video-node.ts'
 import { createServer } from 'node:http'
+import { shoot } from './helpers/pixels.ts'
+import { isBlue, isGreen, isRed, makeColorVideo } from './helpers/video.ts'
 
 const haveFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0 && spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0
 const t = (name: string, fn: () => Promise<void>) => test(name, { skip: !haveFfmpeg && 'ffmpeg が無い' }, fn)
@@ -240,6 +243,175 @@ test('nvenc で書き出せる（使えない環境では飛ばす）', { skip: 
     const out = join(dir, 'nv.mp4')
     await renderVideo(smallComp(), {}, { out, encoder: 'nvenc' })
     assert.equal(videoInfo(out).frames, DUR)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('音を置いた場面を renderVideo だけで書き出すと、音が 1 本入り長さが合い、一時ファイルが残らない', async () => {
+  const dir = tmpdirPath()
+  try {
+    const wav = join(dir, 'bgm.wav')
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.6', wav])
+    const comp = composition({
+      width: 160,
+      height: 90,
+      fps: FPS,
+      duration: DUR,
+      background: '#101828',
+      render: () => [
+        seq(DUR, (f) => rect({ fill: '#3b82f6', x: 10 + f, y: 10, width: 40, height: 40 })),
+        seq(DUR, sound(wav)),
+      ],
+    })
+    const out = join(dir, 'auto-audio.mp4')
+    await renderVideo(comp, {}, { out, encoder: 'x264' })
+    const info = videoInfo(out)
+    assert.equal(info.frames, DUR)
+    const audios = info.streams.filter((s) => s.codec_type === 'audio')
+    assert.equal(audios.length, 1)
+    assert.ok(Math.abs(info.duration - DUR / FPS) <= 1 / FPS, `format.duration ${info.duration}`)
+    assert.ok(Math.abs(Number(audios[0]?.duration) - DUR / FPS) <= 1 / FPS, `audio.duration ${audios[0]?.duration}`)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-') || n.endsWith('.part')).length, 0)
+
+    // audio: false で音を入れない
+    const mutedOut = join(dir, 'muted.mp4')
+    await renderVideo(comp, {}, { out: mutedOut, encoder: 'x264', audio: false })
+    assert.equal(probe(mutedOut).streams.filter((s) => s.codec_type === 'audio').length, 0)
+
+    // range 指定時は自動で音を付けない
+    const partOut = join(dir, 'part.mp4')
+    await renderVideo(comp, {}, { out: partOut, encoder: 'x264', range: [0, 20] })
+    assert.equal(probe(partOut).streams.filter((s) => s.codec_type === 'audio').length, 0)
+
+    // 音つき場面の書き出しを途中で中断しても、音の一時ファイルも out も残らない
+    const abortedOut = join(dir, 'aborted-audio.mp4')
+    const ac = new AbortController()
+    await assert.rejects(
+      renderVideo(comp, {}, {
+        out: abortedOut,
+        encoder: 'x264',
+        signal: ac.signal,
+        onProgress: (d) => {
+          if (d === 5) ac.abort()
+        },
+      }),
+      (e: Error) => e.name === 'AbortError',
+    )
+    assert.equal(existsSync(abortedOut), false)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-') || n.endsWith('.part')).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('range 2 つ → joinChunks(..., { audio }) が一括とコマ数・長さで一致し、音が 1 本入る', async () => {
+  const dir = tmpdirPath()
+  try {
+    const wav = join(dir, 'short.wav')
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.5', wav])
+    const whole = join(dir, 'whole.mp4')
+    const c1 = join(dir, 'c1.mp4')
+    const c2 = join(dir, 'c2.mp4')
+    const joined = join(dir, 'joined-audio.mp4')
+    await renderVideo(smallComp(), {}, { out: whole, encoder: 'x264', audio: wav })
+    await renderVideo(smallComp(), {}, { out: c1, encoder: 'x264', range: [0, 20] })
+    await renderVideo(smallComp(), {}, { out: c2, encoder: 'x264', range: [20, DUR] })
+    await joinChunks([c1, c2], joined, { audio: wav })
+    const a = videoInfo(whole)
+    const b = videoInfo(joined)
+    const bAudios = b.streams.filter((s) => s.codec_type === 'audio')
+    assert.equal(b.frames, a.frames)
+    assert.equal(bAudios.length, 1)
+    assert.ok(Math.abs(b.duration - a.duration) <= 1 / FPS, `duration ${b.duration} vs ${a.duration}`)
+    assert.ok(Math.abs(Number(bAudios[0]?.duration) - DUR / FPS) <= 1 / FPS, `audio duration ${bAudios[0]?.duration}`)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-')).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('動画の背景を置いた場面の書き出し: 決まったコマの色が合い、終了・中断のどちらでも ffmpeg が残らない', async () => {
+  const dir = tmpdirPath()
+  try {
+    const clip = join(dir, 'clip.mp4')
+    await makeColorVideo(clip)
+    const comp = composition({
+      width: 64,
+      height: 48,
+      fps: 10,
+      duration: 30,
+      render: () => video(clip),
+    })
+    const out = join(dir, 'video-bg.mp4')
+    await renderVideo(comp, {}, { out, encoder: 'x264' })
+    assert.equal(activeFfmpegProcesses(), 0, '終了後に動画用 ffmpeg が残っている')
+
+    // 書き出した mp4 を読み直して、コマ 5（赤）・15（緑）・25（青）の色が元の動画と合うことを確かめる
+    const checkComp = composition({ width: 64, height: 48, fps: 10, duration: 30, render: () => video(out) })
+    const assets = await loadAssets(checkComp, {}, nodePlatform)
+    try {
+      for (const [f, pred, name] of [[5, isRed, '赤'], [15, isGreen, '緑'], [25, isBlue, '青']] as const) {
+        await prepareFrame(checkComp, {}, f, assets)
+        const s = shoot(checkComp, {}, f, assets)
+        const [r, g, b] = s.px(32, 24)
+        assert.ok(pred(r, g, b), `書き出し後のコマ ${f}: ${name} のはずが (${r},${g},${b})`)
+      }
+    } finally {
+      await assets.dispose()
+    }
+    assert.equal(activeFfmpegProcesses(), 0)
+
+    // 途中で中断しても、動画用 ffmpeg・一時ファイル・out が残らない
+    const abortedOut = join(dir, 'aborted-video.mp4')
+    const ac = new AbortController()
+    await assert.rejects(
+      renderVideo(comp, {}, {
+        out: abortedOut,
+        encoder: 'x264',
+        signal: ac.signal,
+        onProgress: (d) => {
+          if (d === 5) ac.abort()
+        },
+      }),
+      (e: Error) => e.name === 'AbortError',
+    )
+    assert.equal(activeFfmpegProcesses(), 0, '中断後に動画用 ffmpeg が残っている')
+    assert.equal(existsSync(abortedOut), false)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-') || n.endsWith('.part')).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('動画の中の音（muted: false）が renderVideo だけで書き出した mp4 に入る', async () => {
+  const dir = tmpdirPath()
+  try {
+    const colorClip = join(dir, 'color.mp4')
+    await makeColorVideo(colorClip)
+    const avClip = join(dir, 'av.mp4')
+    execFileSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', colorClip,
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+      '-c:v', 'copy', '-c:a', 'aac', '-shortest', avClip,
+    ])
+    const comp = composition({
+      width: 64,
+      height: 48,
+      fps: 10,
+      duration: 20,
+      render: () => video(avClip, { muted: false, trim: [0, 2] }),
+    })
+    const out = join(dir, 'out-with-video-audio.mp4')
+    await renderVideo(comp, {}, { out, encoder: 'x264' })
+    const info = videoInfo(out)
+    assert.equal(info.frames, 20)
+    const audios = info.streams.filter((s) => s.codec_type === 'audio')
+    assert.equal(audios.length, 1)
+    assert.ok(Math.abs(info.duration - 2) <= 0.15, `duration ${info.duration}`)
+    assert.equal(activeFfmpegProcesses(), 0)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-') || n.endsWith('.part')).length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -5,16 +5,24 @@ import type { CSSProperties, ForwardedRef, ReactElement, Ref } from 'react'
 import type { Composition } from './composition.ts'
 import type { Platform } from './assets.ts'
 import { createPlayer } from './player.ts'
-import type { Player } from './player.ts'
+import type { Player, PlayerAudioOption } from './player.ts'
 
 export type PreviewProps<P> = {
   comp: Composition<P>
   props: P
   loop?: boolean
+  /** 再生の速さ（1 が等倍、正の数）。既定 1。1 以外のときは音は鳴らさない（消音）。 */
   playbackRate?: number
   /** 素材を読み終えたら再生を始める。 */
   autoPlay?: boolean
   platform?: Platform
+  /**
+   * 音の鳴らし方。既定は鳴らさない（`false`）。
+   * `AudioContext` を渡すとそれで鳴らし、`true` で内部作成する。
+   * ブラウザーの自動再生の規則で `AudioContext` が止まっているときは、呼ぶ側（利用者の操作の中）で `ctx.resume()` を行う前提。
+   * `playbackRate` が `1` 以外のときは音を鳴らさない（消音）。
+   */
+  audio?: PlayerAudioOption<P>
   className?: string
   /** canvas の大きさは場面の大きさ（画素）。見た目の大きさは CSS で決める。 */
   style?: CSSProperties
@@ -88,7 +96,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
     [],
   )
 
-  // comp・platform が替わったら作り直す。props・loop・playbackRate は作り直さずに替える。
+  // comp・platform・audio が替わったら作り直す。props・loop・playbackRate は作り直さずに替える。
   useLayoutEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -97,6 +105,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       ...(cur.loop !== undefined && { loop: cur.loop }),
       ...(cur.playbackRate !== undefined && { playbackRate: cur.playbackRate }),
       ...(p.platform && { platform: p.platform }),
+      ...(p.audio !== undefined && { audio: p.audio }),
     })
     playerRef.current = player
     for (const s of subs.current) s.off = player.on(s.event, s.fn)
@@ -109,7 +118,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       readyRef.current = defer()
       for (const s of subs.current) delete s.off
     }
-  }, [p.comp, p.platform])
+  }, [p.comp, p.platform, p.audio])
 
   const first = useRef(true)
   useLayoutEffect(() => {
@@ -141,4 +150,4 @@ export const Preview = forwardRef(PreviewInner) as <P>(
 ) => ReactElement
 
 export { createPlayer } from './player.ts'
-export type { Player, PlayerEvent, PlayerListener, PlayerOptions } from './player.ts'
+export type { Player, PlayerAudioOption, PlayerEvent, PlayerListener, PlayerOptions } from './player.ts'

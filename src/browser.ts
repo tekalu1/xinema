@@ -5,4 +5,4 @@ export type { BrowserAudio, BrowserAudioFailure, BrowserAudioOptions } from './b
 export { loadAssets } from './assets.ts'
 export { drawFrame, prepareFrame } from './draw.ts'
 export { createPlayer } from './player.ts'
-export type { Player, PlayerEvent, PlayerListener, PlayerOptions } from './player.ts'
+export type { Player, PlayerAudioOption, PlayerEvent, PlayerListener, PlayerOptions } from './player.ts'

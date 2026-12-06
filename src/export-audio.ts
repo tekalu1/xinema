@@ -12,6 +12,8 @@ export type MixOptions = {
   sampleRate?: number
   /** 書き出すコマの範囲 [from, to)（`to` を含まない。既定は場面全体）。 */
   range?: readonly [from: number, to: number]
+  /** 中断の合図。動いている ffmpeg・ffprobe は止める。 */
+  signal?: AbortSignal
 }
 
 export type RenderAudioOptions = MixOptions & {
@@ -33,17 +35,34 @@ export type MixedAudio = {
 /** コマ → サンプルの位置。累積でなく、場面の先頭からの位置で丸めるので、何コマ進んでも端数がたまらない。 */
 export const sampleAt = (frame: number, sampleRate: number, fps: number): number => Math.round((frame * sampleRate) / fps)
 
-function ffmpeg(args: string[], input?: Buffer): Promise<Buffer> {
+class AudioAbortError extends Error {
+  constructor() {
+    super('renderAudio: 中断された')
+    this.name = 'AbortError'
+  }
+}
+
+function ffmpeg(args: string[], input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  if (signal?.aborted) return Promise.reject(new AudioAbortError())
   return new Promise((resolve, reject) => {
     const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', 'error', ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
     const out: Buffer[] = []
     const err: Buffer[] = []
+    const onAbort = () => {
+      child.kill('SIGKILL')
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout.on('data', (c: Buffer) => out.push(c))
     child.stderr.on('data', (c: Buffer) => err.push(c))
     child.stdin.on('error', () => {}) // ffmpeg が先に終わったときの EPIPE は終了コードで見る
-    child.on('error', (e) => reject(new Error(`ffmpeg を起動できない: ${e.message}`)))
+    child.on('error', (e) => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(signal?.aborted ? new AudioAbortError() : new Error(`ffmpeg を起動できない: ${e.message}`))
+    })
     child.on('close', (code) => {
-      if (code === 0) resolve(Buffer.concat(out))
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) reject(new AudioAbortError())
+      else if (code === 0) resolve(Buffer.concat(out))
       else reject(new Error(`ffmpeg が失敗した (code ${code}): ${Buffer.concat(err).toString('utf8').trim()}`))
     })
     child.stdin.end(input)
@@ -51,17 +70,27 @@ function ffmpeg(args: string[], input?: Buffer): Promise<Buffer> {
 }
 
 /** 最初の音声ストリームのチャンネル数（ffprobe）。音声が無い・読めなければ投げる。 */
-function channelCount(src: string): Promise<number> {
+function channelCount(src: string, signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) return Promise.reject(new AudioAbortError())
   return new Promise((resolve, reject) => {
     const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'csv=p=0', src], {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     const out: Buffer[] = []
     const err: Buffer[] = []
+    const onAbort = () => {
+      child.kill('SIGKILL')
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout.on('data', (c: Buffer) => out.push(c))
     child.stderr.on('data', (c: Buffer) => err.push(c))
-    child.on('error', (e) => reject(new Error(`ffprobe を起動できない: ${e.message}`)))
+    child.on('error', (e) => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(signal?.aborted ? new AudioAbortError() : new Error(`ffprobe を起動できない: ${e.message}`))
+    })
     child.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) return reject(new AudioAbortError())
       const n = Number(Buffer.concat(out).toString('utf8').trim())
       if (code === 0 && Number.isInteger(n) && n > 0) resolve(n)
       else reject(new Error(`ffmpeg（ffprobe）が音を読めない: ${src} ${Buffer.concat(err).toString('utf8').trim()}`))
@@ -70,16 +99,16 @@ function channelCount(src: string): Promise<number> {
 }
 
 /** 1 つの音を、trim の範囲だけ 2 チャンネル・指定のサンプルレートの PCM にする。 */
-async function decode(track: AudioTrack, sampleRate: number): Promise<Float32Array> {
+async function decode(track: AudioTrack, sampleRate: number, signal?: AbortSignal): Promise<Float32Array> {
   const args: string[] = []
   if (track.trim.start > 0) args.push('-ss', String(track.trim.start))
   if (track.trim.end !== undefined) args.push('-t', String(track.trim.end - track.trim.start))
   // モノラルを `-ac 2` で左右に開くと、既定では -3 dB になる。音量が変わらないよう、モノラルは左右に同じ大きさで入れる。
-  const mono = (await channelCount(track.src)) === 1
+  const mono = (await channelCount(track.src, signal)) === 1
   args.push('-i', track.src, '-vn')
   if (mono) args.push('-af', 'pan=stereo|c0=c0|c1=c0')
   args.push('-ac', '2', '-ar', String(sampleRate), '-f', 'f32le', 'pipe:1')
-  const buf = await ffmpeg(args)
+  const buf = await ffmpeg(args, undefined, signal)
   const view = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4))
   return view.slice(0, view.length - (view.length % 2))
 }
@@ -106,23 +135,39 @@ export async function mixAudio<P>(comp: Composition<P>, props: P, options: MixOp
     if (hi <= lo) continue
     const key = `${track.src}\n${track.trim.start}\n${track.trim.end ?? ''}`
     let pending = decoded.get(key)
-    if (!pending) decoded.set(key, (pending = decode(track, sampleRate)))
+    if (!pending) decoded.set(key, (pending = decode(track, sampleRate, options.signal)))
     const pcm = await pending
     const frames = pcm.length / 2
     if (frames === 0) continue
     const gains = volumeSamples(track, Math.ceil(track.duration) + 1)
     const perSample = fps / sampleRate
+    const rate = track.playbackRate
     for (let g = lo; g < hi; g++) {
       const i = g - startS
-      const idx = track.loop ? i % frames : i
-      if (idx >= frames) break
+      let l: number
+      let r: number
+      if (rate === 1) {
+        const idx = track.loop ? i % frames : i
+        if (idx >= frames) break
+        l = pcm[idx * 2] as number
+        r = pcm[idx * 2 + 1] as number
+      } else {
+        const raw = i * rate
+        if (!track.loop && raw >= frames) break
+        const pos = track.loop ? raw % frames : raw
+        const i0 = Math.floor(pos)
+        const fracPos = pos - i0
+        const i1 = i0 + 1 < frames ? i0 + 1 : track.loop ? 0 : i0
+        l = (pcm[i0 * 2] as number) * (1 - fracPos) + (pcm[i1 * 2] as number) * fracPos
+        r = (pcm[i0 * 2 + 1] as number) * (1 - fracPos) + (pcm[i1 * 2 + 1] as number) * fracPos
+      }
       const p = i * perSample
       const k = Math.floor(p)
       const frac = p - k
       const gain = (gains[k] as number) * (1 - frac) + (gains[k + 1] as number) * frac
       const o = (g - s0) * 2
-      mix[o] = (mix[o] as number) + (pcm[idx * 2] as number) * gain
-      mix[o + 1] = (mix[o + 1] as number) + (pcm[idx * 2 + 1] as number) * gain
+      mix[o] = (mix[o] as number) + l * gain
+      mix[o + 1] = (mix[o + 1] as number) + r * gain
     }
   }
   return { sampleRate, channels: 2, length, samples: mix }
@@ -141,6 +186,7 @@ export async function renderAudio<P>(comp: Composition<P>, props: P, options: Re
         '-c:a', 'aac', '-b:a', `${options.bitrateKbps ?? 192}k`, '-movflags', '+faststart', '-f', 'mp4', part,
       ],
       Buffer.from(clipped.buffer, clipped.byteOffset, clipped.byteLength),
+      options.signal,
     )
     await rename(part, options.out)
   } finally {

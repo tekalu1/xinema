@@ -3,7 +3,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
-import { audioTracks, composition, group, interpolate, rect, resolveFrame, seq, series, sound, text } from '../src/index.ts'
+import { audioTracks, composition, group, interpolate, rect, resolveFrame, seq, series, sound, text, video } from '../src/index.ts'
 import { mixAudio, renderAudio, sampleAt } from '../src/node.ts'
 import { shoot } from './helpers/pixels.ts'
 import { extent, ffmpegSkip, ffmpegSync, makeConstant, makeSine, makeStep, peak, tempDir } from './helpers/audio.ts'
@@ -79,6 +79,26 @@ describe('audioTracks（置き方）', () => {
   test('壊れた指定は投げる（trim の終わりが始め以下）', () => {
     assert.throws(() => sound('a.wav', { trim: [2, 1] }), /trim/)
     assert.throws(() => sound('a.wav', { trim: [-1, 1] }), /trim/)
+  })
+
+  test('video ノードの音: muted（既定 true）では入らず、muted: false で trim・loop・playbackRate が入る', () => {
+    const comp = composition({
+      width: 8, height: 8, fps: 30, duration: 120,
+      render: () => [
+        video('muted-default.mp4'),
+        video('muted-true.mp4', { muted: true }),
+        seq(60, video('unmuted.mp4', { muted: false, trim: [0.5, 2], loop: true, playbackRate: 1.5 }), { from: 30 }),
+      ],
+    })
+    const tracks = audioTracks(comp, none)
+    assert.equal(tracks.length, 1)
+    assert.equal(tracks[0]?.src, 'unmuted.mp4')
+    assert.equal(tracks[0]?.start, 30)
+    assert.equal(tracks[0]?.duration, 60)
+    assert.deepEqual(tracks[0]?.trim, { start: 0.5, end: 2 })
+    assert.equal(tracks[0]?.loop, true)
+    assert.equal(tracks[0]?.playbackRate, 1.5)
+    assert.equal(tracks[0]?.volume(0), 1)
   })
 })
 
@@ -229,5 +249,55 @@ describe('mixAudio / renderAudio（Node・ffmpeg）', { skip: ffmpegSkip }, () =
 
   test('読めない音は書き出しを止める（黙って無音にしない）', async () => {
     await assert.rejects(mixAudio(scene(() => sound(join(dir, 'ない.wav')) as never), none, { sampleRate: SR }), /ffmpeg/)
+  })
+
+  test('video ノードの音: muted は無音、muted: false で trim・loop・playbackRate が映像と同じ規則で効く', async () => {
+    // 0.0〜0.5 秒が振幅 0.5、0.5〜1.0 秒が無音のステップ音を持つ mp4 を作る
+    const stepWav = join(dir, 'vid-step.wav')
+    const avMp4 = join(dir, 'vid-step.mp4')
+    makeStep(stepWav, { seconds: 1, loud: 0.5, sampleRate: SR, value: 0.5 })
+    ffmpegSync([
+      '-f', 'lavfi', '-i', 'color=c=black:s=16x16:r=10:d=1',
+      '-i', stepWav,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'pcm_s16le', '-movflags', '+faststart',
+      // mov コンテナは非圧縮 PCM をそのまま持てるので、AAC 遅延無しでサンプル位置を厳密に見られる
+      avMp4.replace(/\.mp4$/, '.mov'),
+    ])
+    const avMov = avMp4.replace(/\.mp4$/, '.mov')
+
+    // muted（既定 true）と明示 true は無音
+    const muted = await mixAudio(scene(() => [video(avMov), video(avMov, { muted: true })] as never, { duration: 30 }), none, { sampleRate: SR })
+    assert.equal(peak(muted.samples, 0, muted.length), 0)
+
+    // trim [0.2, 0.8]（0.3 秒有音 + 0.3 秒無音）を 2 倍速・開始 15 コマ（0.5 秒）→ 0.50〜0.65 秒有音、0.65 秒以降無音
+    const fast = await mixAudio(
+      scene(() => seq(30, video(avMov, { muted: false, trim: [0.2, 0.8], playbackRate: 2 }), { from: 15 }) as never, { duration: 60 }),
+      none,
+      { sampleRate: SR },
+    )
+    assert.equal(peak(fast.samples, 0, Math.round(0.49 * SR)), 0)
+    assert.ok(peak(fast.samples, Math.round(0.51 * SR), Math.round(0.64 * SR)) > 0.45)
+    assert.ok(peak(fast.samples, Math.round(0.66 * SR), Math.round(1.9 * SR)) < 0.01)
+
+    // 同じ条件に loop: true → 0.3 秒周期（0.00〜0.15 有音、0.15〜0.30 無音、0.30〜0.45 有音、0.45〜0.60 無音）
+    const looped = await mixAudio(
+      scene(() => seq(30, video(avMov, { muted: false, trim: [0.2, 0.8], playbackRate: 2, loop: true })) as never, { duration: 30 }),
+      none,
+      { sampleRate: SR },
+    )
+    assert.ok(peak(looped.samples, Math.round(0.02 * SR), Math.round(0.13 * SR)) > 0.45)
+    assert.ok(peak(looped.samples, Math.round(0.17 * SR), Math.round(0.28 * SR)) < 0.01)
+    assert.ok(peak(looped.samples, Math.round(0.32 * SR), Math.round(0.43 * SR)) > 0.45)
+    assert.ok(peak(looped.samples, Math.round(0.47 * SR), Math.round(0.58 * SR)) < 0.01)
+
+    // 0.5 倍速: 0.3 秒の有音が 0.6 秒に伸びる
+    const slow = await mixAudio(
+      scene(() => seq(45, video(avMov, { muted: false, trim: [0.2, 0.8], playbackRate: 0.5 })) as never, { duration: 45 }),
+      none,
+      { sampleRate: SR },
+    )
+    assert.ok(peak(slow.samples, Math.round(0.05 * SR), Math.round(0.55 * SR)) > 0.45)
+    assert.ok(peak(slow.samples, Math.round(0.65 * SR), Math.round(1.4 * SR)) < 0.01)
   })
 })

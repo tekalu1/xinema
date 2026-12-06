@@ -7,8 +7,11 @@ import { dirname, join } from 'node:path'
 import type { Composition } from './composition.ts'
 import { compositionMeta } from './composition.ts'
 import { nodePlatform, createFrameCanvas } from './node.ts'
+import type { LoadedAssets } from './assets.ts'
 import { loadAssets } from './assets.ts'
-import { drawFrame } from './draw.ts'
+import { audioTracks } from './audio.ts'
+import { renderAudio } from './export-audio.ts'
+import { drawFrame, prepareFrame } from './draw.ts'
 
 export type Encoder = 'auto' | 'nvenc' | 'x264'
 
@@ -19,8 +22,13 @@ export type RenderVideoOptions = {
   range?: readonly [number, number]
   /** エンコーダー。`auto`（既定）は NVENC が使えれば使い、だめなら x264。 */
   encoder?: Encoder
-  /** 既にある音声ファイルのパス。映像に mux する（音の生成はしない）。 */
-  audio?: string
+  /**
+   * 音の扱い。
+   * - 文字列: 既にある音声ファイルのパスを映像に mux する。
+   * - `false`: 音を入れない（場面に `sound`・`video({ muted: false })` があっても無音）。
+   * - 省略: `range` が無く、場面の木に音（`audioTracks`）があれば自動で `renderAudio` して mux する。`range` があるときは自動で付けない。
+   */
+  audio?: string | false
   /** 書き出したコマ数／全体を受け取る。 */
   onProgress?: (done: number, total: number) => void
   /** 中断の合図。残った ffmpeg のプロセスと一時ファイルは消す。 */
@@ -63,7 +71,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     throw new Error(`renderVideo: range は 0 <= from < to <= ${durationInFrames} の整数 (${JSON.stringify(opts.range)})`)
   }
   if (opts.signal?.aborted) throw new RenderAbortError()
-  if (opts.range && opts.audio) {
+  if (opts.range && typeof opts.audio === 'string') {
     throw new Error('renderVideo: range と audio は一緒に渡せない（音は範囲をつないだ後に付ける）')
   }
 
@@ -71,6 +79,9 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
   const total = to - from
   // `out` と同じ場所に一時ファイルを作る（置き換えが rename で済むように）
   const tmp = join(dirname(opts.out), `.xinema-${process.pid}-${Math.random().toString(36).slice(2)}.mp4`)
+  let audioTmp: string | undefined
+  let assets: LoadedAssets | undefined
+  let disposed = false
 
   // 中断したとき ffmpeg が生き残らないよう殺し、待っている側には AbortError で返す
   let killFFmpeg: () => void = () => {}
@@ -90,9 +101,26 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
 
   try {
     // 素材は ffmpeg を起こす前に読む（読んでいる間に ffmpeg を待たせない・読み込みに失敗しても ffmpeg は要らない）
-    const assets = await loadAssets(comp, props, nodePlatform)
+    const assetsPromise = loadAssets(comp, props, nodePlatform)
+    assetsPromise.then(
+      (a) => {
+        if (disposed) void a.dispose()
+      },
+      () => {},
+    )
+    assets = await Promise.race([assetsPromise, aborted])
     const { canvas, ctx } = createFrameCanvas(comp, props)
     if (opts.signal?.aborted) throw new RenderAbortError()
+
+    let audioPath: string | undefined
+    if (typeof opts.audio === 'string') {
+      audioPath = opts.audio
+    } else if (opts.audio !== false && !opts.range && audioTracks(comp, props).length > 0) {
+      audioTmp = join(dirname(opts.out), `.xinema-${process.pid}-${Math.random().toString(36).slice(2)}.m4a`)
+      await Promise.race([renderAudio(comp, props, { out: audioTmp, signal: opts.signal }), aborted])
+      if (opts.signal?.aborted) throw new RenderAbortError()
+      audioPath = audioTmp
+    }
 
     const args = [
       '-hide_banner',
@@ -110,7 +138,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
       '-i',
       '-',
     ]
-    if (opts.audio) args.push('-i', opts.audio, '-af', `apad=whole_dur=${total / fps}`, '-c:a', 'aac', '-t', String(total / fps))
+    if (audioPath) args.push('-i', audioPath, '-af', `apad=whole_dur=${total / fps}`, '-c:a', 'aac', '-t', String(total / fps))
     args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
 
     const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
@@ -129,6 +157,11 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
 
     let done = 0
     for (let f = from; f < to; f++) {
+      if (opts.signal?.aborted) throw new RenderAbortError()
+      if (assets.hasVideo) {
+        await Promise.race([prepareFrame(comp, props, f, assets), aborted])
+        if (opts.signal?.aborted) throw new RenderAbortError()
+      }
       drawFrame(ctx, comp, props, f, assets)
       // 次のコマを描く間に前の画素が変わらないよう、画素は写してから渡す
       const buf = Buffer.from(canvas.data())
@@ -152,18 +185,64 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     await ffmpegGone
     throw opts.signal?.aborted ? new RenderAbortError() : error
   } finally {
+    disposed = true
     opts.signal?.removeEventListener('abort', onAbort)
+    await assets?.dispose()
     await rm(tmp, { force: true })
+    if (audioTmp) {
+      await rm(audioTmp, { force: true })
+      await rm(`${audioTmp}.part`, { force: true })
+    }
   }
+}
+
+export type JoinChunksOptions = {
+  /** つないだ映像に mux する音声ファイルのパス（映像の長さに合わせて pad・切り詰めする）。 */
+  audio?: string
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const stderr: Buffer[] = []
+    p.stderr!.on('data', (d: Buffer) => stderr.push(d))
+    p.on('error', reject)
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg が ${code} で終わった: ${Buffer.concat(stderr).toString('utf8').trim()}`))))
+  })
+}
+
+/** 映像ストリームの長さ（秒）を ffprobe で読む。取れなければ format.duration。 */
+function probeVideoDuration(file: string): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const p = spawn('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=duration:format=duration', '-of', 'json', file], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    p.stdout!.on('data', (d: Buffer) => out.push(d))
+    p.stderr!.on('data', (d: Buffer) => err.push(d))
+    p.on('error', reject)
+    p.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`ffprobe が ${code} で終わった: ${Buffer.concat(err).toString('utf8').trim()}`))
+      const parsed = JSON.parse(Buffer.concat(out).toString('utf8')) as {
+        streams?: { duration?: string }[]
+        format?: { duration?: string }
+      }
+      const d = Number(parsed.streams?.[0]?.duration ?? parsed.format?.duration)
+      if (Number.isFinite(d) && d > 0) resolve(d)
+      else reject(new Error(`joinChunks: 映像の長さを読めない (${file})`))
+    })
+  })
 }
 
 /**
  * `range` で分けて書き出した mp4 を、エンコードし直さずに 1 本につなげる（concat demuxer）。
  * コーデック・大きさ・fps がそろっていること（同じ comp の範囲分けを想定）。
+ * `opts.audio` を渡すと、つないだ映像に 1 回だけ音声を mux する（長さは映像ちょうど）。
  */
-export async function joinChunks(files: readonly string[], out: string): Promise<void> {
+export async function joinChunks(files: readonly string[], out: string, opts: JoinChunksOptions = {}): Promise<void> {
   if (files.length === 0) throw new Error('joinChunks: ファイルが無い')
-  if (files.length === 1) {
+  if (files.length === 1 && !opts.audio) {
     await rename(files[0]!, out)
     return
   }
@@ -171,14 +250,32 @@ export async function joinChunks(files: readonly string[], out: string): Promise
   const list = join(dir, 'concat.txt')
   const tmp = join(dirname(out), `.xinema-${process.pid}-${Math.random().toString(36).slice(2)}.mp4`)
   try {
-    await writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'))
-    await new Promise<void>((resolve, reject) => {
-      const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', tmp], { stdio: ['ignore', 'ignore', 'pipe'] })
-      const stderr: Buffer[] = []
-      p.stderr!.on('data', (d: Buffer) => stderr.push(d))
-      p.on('error', reject)
-      p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg が ${code} で終わった: ${Buffer.concat(stderr).toString('utf8').trim()}`))))
-    })
+    let videoInput: string
+    if (files.length === 1) {
+      videoInput = files[0]!
+    } else {
+      await writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'))
+      if (!opts.audio) {
+        await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', tmp])
+        await rename(tmp, out)
+        return
+      }
+      videoInput = join(dir, 'joined.mp4')
+      await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', videoInput])
+    }
+    const dur = await probeVideoDuration(videoInput)
+    await runFfmpeg([
+      '-i', videoInput,
+      '-i', opts.audio!,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'copy',
+      '-af', `apad=whole_dur=${dur}`,
+      '-c:a', 'aac',
+      '-t', String(dur),
+      '-movflags', '+faststart',
+      tmp,
+    ])
     await rename(tmp, out)
   } finally {
     await rm(dir, { recursive: true, force: true })

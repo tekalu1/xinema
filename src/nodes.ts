@@ -106,7 +106,7 @@ export type VideoNode = {
   readonly loop?: boolean
   /** 再生の速さ。既定 1。 */
   readonly playbackRate?: number
-  /** 音を使わないか。既定 true（動画の中の音は今は扱わない。false は audioTracks が拾う目印）。 */
+  /** 音を使わないか。既定 true。`false` なら動画の中の音を `audioTracks` に入れる。 */
   readonly muted?: boolean
   /** 読み込みに失敗したとき、代わりの枠に出す文字。 */
   readonly alt?: string

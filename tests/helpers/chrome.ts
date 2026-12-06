@@ -35,7 +35,7 @@ export type Served = { type: string; body: string | Buffer }
 /** ページを開いて、ページが `/result` に POST した JSON を返す。終わったら Chrome・サーバー・一時フォルダーを片づける。 */
 export async function runInChrome<T>(
   chrome: string,
-  opts: { page: string; files?: Record<string, Served>; timeoutMs?: number },
+  opts: { page: string; path?: string; files?: Record<string, Served>; timeoutMs?: number },
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), 'xinema-chrome-'))
   let resolveResult!: (v: T) => void
@@ -58,7 +58,25 @@ export async function runInChrome<T>(
       }
       if (url.pathname === '/') return send(200, 'text/html; charset=utf-8', opts.page)
       const served = opts.files?.[url.pathname]
-      if (served) return send(200, served.type, served.body)
+      if (served) {
+        if (Buffer.isBuffer(served.body)) {
+          const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')
+          if (range) {
+            const start = Number(range[1])
+            const end = range[2] ? Math.min(Number(range[2]), served.body.length - 1) : served.body.length - 1
+            res.writeHead(206, {
+              'content-type': served.type,
+              'content-range': `bytes ${start}-${end}/${served.body.length}`,
+              'accept-ranges': 'bytes',
+              'cache-control': 'no-store',
+            })
+            return res.end(served.body.subarray(start, end + 1))
+          }
+          res.writeHead(200, { 'content-type': served.type, 'accept-ranges': 'bytes', 'cache-control': 'no-store' })
+          return res.end(served.body)
+        }
+        return send(200, served.type, served.body)
+      }
       if (/^\/(src|tests\/helpers)\/[\w.-]+\.ts$/.test(url.pathname)) {
         const file = resolve(ROOT, '.' + url.pathname)
         if (file.startsWith(ROOT + sep) && existsSync(file)) {
@@ -88,7 +106,7 @@ export async function runInChrome<T>(
       '--disable-backgrounding-occluded-windows',
       `--user-data-dir=${join(dir, 'profile')}`,
       '--window-size=1200,2000',
-      `${base}/`,
+      `${base}${opts.path ?? '/'}`,
     ],
     { stdio: 'ignore' },
   )

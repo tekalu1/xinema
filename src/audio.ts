@@ -3,7 +3,7 @@
 // ブラウザー（./browser-audio.ts）と Node（./export-audio.ts）が、同じ一覧を鳴らす・混ぜる。
 import type { Composition } from './composition.ts'
 import { compositionMeta, renderTree } from './composition.ts'
-import type { Node, SoundNode } from './nodes.ts'
+import type { Node, SoundNode, VideoNode } from './nodes.ts'
 
 export type AudioTrack = {
   readonly src: string
@@ -14,6 +14,8 @@ export type AudioTrack = {
   /** 元の音の使う範囲（秒）。`end` が無ければ最後まで。 */
   readonly trim: { readonly start: number; readonly end?: number }
   readonly loop: boolean
+  /** 元の音を進める速さ（動画ノードの音。`sound` はいつも 1）。 */
+  readonly playbackRate: number
   /** 「鳴り始めから数えたコマ」→ 倍率（0 以上）。コマの間は直線でつなぐ。 */
   readonly volume: (frame: number) => number
 }
@@ -23,7 +25,15 @@ function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
   const volume = typeof v === 'function' ? v : () => v
   const [ts, te] = node.trim ?? [0]
   const trim = te === undefined || !Number.isFinite(te) ? { start: ts } : { start: ts, end: te }
-  return { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, volume }
+  return { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, playbackRate: 1, volume }
+}
+
+function trackOfVideo(node: VideoNode, start: number, end: number): AudioTrack {
+  const [ts, te] = node.trim ?? [0]
+  const trim = te === undefined || !Number.isFinite(te) ? { start: ts } : { start: ts, end: te }
+  const rate = node.playbackRate ?? 1
+  if (!(rate > 0) || !Number.isFinite(rate)) throw new Error(`video: playbackRate が正しくない (${rate})`)
+  return { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, playbackRate: rate, volume: () => 1 }
 }
 
 /**
@@ -53,6 +63,11 @@ export function audioTracks<P>(comp: Composition<P>, props: P): AudioTrack[] {
       case 'sound': {
         const s = offset + (node.from ?? 0)
         if (end > s) out.push(trackOf(node, s, end))
+        return
+      }
+      case 'video': {
+        if (node.muted !== false) return
+        if (end > offset) out.push(trackOfVideo(node, offset, end))
         return
       }
       default:

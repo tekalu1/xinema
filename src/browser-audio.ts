@@ -94,18 +94,21 @@ export async function createBrowserAudio<P>(
       const trimEnd = Math.min(track.trim.end ?? buffer.duration, buffer.duration)
       const trimLen = trimEnd - trimStart
       if (!(trimLen > 0)) continue
-      if (!track.loop && into >= trimLen) continue
+      const rate = track.playbackRate
+      const srcInto = into * rate
+      if (!track.loop && srcInto >= trimLen) continue
 
       const source = ctx.createBufferSource()
       source.buffer = buffer
+      if (rate !== 1) source.playbackRate.value = rate
       const when = now + Math.max(0, -elapsed)
       if (track.loop) {
         source.loop = true
         source.loopStart = trimStart
         source.loopEnd = trimEnd
-        source.start(when, trimStart + (into % trimLen), remaining)
+        source.start(when, trimStart + (srcInto % trimLen), remaining)
       } else {
-        source.start(when, trimStart + into, Math.min(remaining, trimLen - into))
+        source.start(when, trimStart + srcInto, Math.min(remaining, (trimLen - srcInto) / rate))
       }
 
       // 音量: コマごとの値を、コマの間は直線でつなぐ

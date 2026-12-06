@@ -50,6 +50,8 @@ export type AssetFailure = { kind: 'image' | 'font' | 'video'; src: string; erro
 
 export type LoadedAssets = AssetStore & {
   readonly failures: readonly AssetFailure[]
+  /** 場面に動画ノードがあるか（再生機が描く前に時刻合わせが要るかの目印）。 */
+  readonly hasVideo: boolean
   /** 読み込んだ素材（動画のデコーダーなど）を全部止める。描き終えたら呼ぶ。 */
   dispose(): Promise<void>
 }
@@ -99,6 +101,7 @@ export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Pl
     image: (src) => imageMap.get(src),
     video: (src) => videoMap.get(src),
     failures,
+    hasVideo: videos.size > 0,
     dispose: async () => {
       await Promise.all([...videoMap.values()].map((v) => v.dispose()))
     },
