@@ -1,25 +1,163 @@
 # xinema
 
-コードで場面を組み、ブラウザーの `<canvas>` でのプレビューと Node（Skia）での書き出しを同じ Canvas2D の描画コードで動かす動画描画ライブラリ。
+Write video scenes in code. Preview them in the browser and render them to MP4 in Node, from the same Canvas2D drawing code.
 
-Chrome を同梱せずに動き、GPU があれば使い、GPU の無い Linux サーバーでも高速に書き出すことを目指す。
+A scene is plain TypeScript: a function from props and a frame number to a tree of rects, text, images, video and sound. In the browser the tree is drawn onto a `<canvas>`; in Node it is drawn with Skia ([`@napi-rs/canvas`](https://github.com/Brooooooklyn/canvas)) and piped to ffmpeg. No headless browser is involved.
 
-## 状態
+> **Status:** early development. xinema is not published to npm yet and the API may change.
 
-開発中（npm 未公開・`package.json` は `"private": true`）。
+## Features
 
-## 実装の方針
+- One scene definition for both the browser preview and the Node export
+- Browser player (`createPlayer`) and a React `<Preview>` component
+- Node export to MP4 with `renderVideo`, with progress callbacks, cancellation (`AbortSignal`) and range rendering (`joinChunks` concatenates the pieces)
+- H.264 via NVENC when available, x264 otherwise
+- Rects, text, images, gradients, fonts, video and sound nodes; `seq` / `series` for timing; `interpolate`, `spring` and easing helpers
+- Audio mixing into the exported MP4 and Web Audio playback in the browser
 
-- **独立した実装:** Remotion などの既存ライブラリのソースコードは参照せず、Canvas2D API と公開の数学式（減衰振動のばねなど）から独自に実装する。
-- **同じ描画コード:** ブラウザーの `<canvas>` と Node の Skia（`@napi-rs/canvas`）の両方で同じ描画の核を動かす。
+## Requirements
 
-## 音の扱い（書き出しと再生機）
+- Node.js >= 22.16
+- `ffmpeg` and `ffprobe` on your `PATH` (Node export only)
+- [`@napi-rs/canvas`](https://www.npmjs.com/package/@napi-rs/canvas) (Node export only; install it yourself)
+- `react` >= 18 (optional, only for `xinema/react`)
 
-- **書き出し（`xinema/node`）:** 場面の木に `sound` または `video({ muted: false })` があり、`renderVideo` の `audio` と `range` を省くと、自動で音を合成（`renderAudio`）して映像に mux する。無音にしたいときは `audio: false`。`range` で分けて書き出した mp4 に音を付けるときは `joinChunks(files, out, { audio })` を使う。
-- **再生機（`xinema/browser`・`xinema/react`）:** `createPlayer` と `<Preview>` の `audio` に `AudioContext` または `true` を渡すと Web Audio で鳴る（既定は鳴らさない）。ブラウザーの自動再生の規則で `AudioContext` が止まっているときは、呼ぶ側（利用者の操作の中）で `ctx.resume()` を行う前提。`playbackRate` が `1` 以外のときは音を鳴らさない（消音）。
+## Installation
 
-## ライセンスと開発
+xinema is not on npm. The package ships TypeScript sources, which Node refuses to load from `node_modules`, so use it through a bundler or run it from a clone.
 
-- ライセンス: [MIT](LICENSE)
-- 開発への参加: [CONTRIBUTING.md](CONTRIBUTING.md)
-- セキュリティ報告: [SECURITY.md](SECURITY.md)
+Install from GitHub and bundle with your tool of choice (esbuild, Vite, ...):
+
+```sh
+npm install github:tekalu1/xinema @napi-rs/canvas
+npm install -D esbuild
+```
+
+Or clone the repository and work inside it:
+
+```sh
+git clone https://github.com/tekalu1/xinema.git
+cd xinema
+npm ci
+```
+
+## Quick start
+
+Define a scene. `seq(90, ...)` draws for 90 frames and passes the local frame number to its child.
+
+```ts
+// scene.ts
+import { composition, interpolate, seq, text } from 'xinema'
+
+const clamp = { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' } as const
+
+export const hello = composition<{ title: string }>({
+  width: 1280,
+  height: 720,
+  fps: 30,
+  duration: 90, // frames (3 seconds)
+  background: '#101828',
+  fonts: [{ family: 'Inter', src: './fonts/Inter-Bold.ttf' }],
+  render: ({ title }) =>
+    seq(90, (frame) =>
+      text(title, {
+        font: 'Inter',
+        size: 96,
+        opacity: interpolate(frame, [0, 20], [0, 1], clamp),
+        translate: [0, interpolate(frame, [0, 20], [40, 0], clamp)],
+      }),
+    ),
+})
+```
+
+Fonts are registered through `fonts`; `src` is a URL in the browser and a file path or URL in Node.
+
+### Preview in the browser
+
+```ts
+import { createPlayer } from 'xinema/browser'
+import { hello } from './scene.ts'
+
+const canvas = document.querySelector('canvas')!
+const player = createPlayer(canvas, hello, { title: 'Hello, xinema' }, { loop: true })
+
+await player.ready
+player.play()
+```
+
+The player also offers `pause()`, `seek(frame)`, `setProps(props)` and `on('frame' | 'play' | 'pause' | 'seek' | 'ended', fn)`.
+
+With React:
+
+```tsx
+import { useRef } from 'react'
+import { Preview } from 'xinema/react'
+import type { PreviewHandle } from 'xinema/react'
+import { hello } from './scene.ts'
+
+const props = { title: 'Hello, xinema' }
+
+export function App() {
+  const ref = useRef<PreviewHandle<typeof props>>(null)
+  return (
+    <>
+      <Preview ref={ref} comp={hello} props={props} loop style={{ width: 640 }} />
+      <button onClick={() => ref.current?.play()}>Play</button>
+    </>
+  )
+}
+```
+
+Keep `comp` stable (a module-level constant or `useMemo`); a new `comp` recreates the player.
+
+### Render to MP4 in Node
+
+```ts
+// render.ts
+import { renderVideo } from 'xinema/node'
+import { hello } from './scene.ts'
+
+await renderVideo(hello, { title: 'Hello, xinema' }, {
+  out: 'hello.mp4',
+  onProgress: (done, total) => console.log(`${done}/${total}`),
+})
+```
+
+Bundle and run it (`@napi-rs/canvas` is a native module, so keep it external):
+
+```sh
+npx esbuild render.ts --bundle --platform=node --format=esm \
+  --external:@napi-rs/canvas --outfile=dist/render.mjs
+node dist/render.mjs
+```
+
+Inside a clone of this repository no bundling is needed: put `scene.ts` and `render.ts` in the clone and run `node --experimental-strip-types render.ts`.
+
+## Audio
+
+Add `sound('./music.mp3', { volume: 0.5 })` to a `seq` (or use `video(src, { muted: false })`). `renderVideo` then mixes the audio and muxes it into the MP4 automatically; pass `audio: false` to disable it, or `audio: 'file.m4a'` to use your own track. In the browser, pass an `AudioContext` as the player's `audio` option (or `<Preview audio>`) and call `audioContext.resume()` from a user gesture. Audio is muted when `playbackRate` is not `1`.
+
+## API
+
+Four entry points:
+
+| Import | Contents |
+| --- | --- |
+| `xinema` | Scene building (`composition`, `seq`, `series`, `group`, `rect`, `text`, `image`, `video`, `sound`, `linearGradient`), `interpolate`, `spring`, `Easing`, `resolveFrame`, `drawFrame` |
+| `xinema/browser` | `createPlayer`, `browserPlatform`, `createBrowserAudio` |
+| `xinema/node` | `renderVideo`, `joinChunks`, `renderAudio`, `mixAudio`, `nodePlatform` |
+| `xinema/react` | `<Preview>` |
+
+Options are documented in the TSDoc comments in [`src/`](src).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## License
+
+[MIT](LICENSE)
