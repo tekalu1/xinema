@@ -1,0 +1,24 @@
+{
+  "areas": {
+    "app": [
+      "src/"
+    ],
+    "repository": [
+      ".githooks/",
+      ".github/",
+      ".gitattributes",
+      ".gitignore",
+      "AGENTS.md",
+      "README.md",
+      "docs/",
+      "package.json",
+      "package-lock.json",
+      "scripts/",
+      "tests/"
+    ]
+  },
+  "allowedMarkdown": [
+    "AGENTS.md",
+    "README.md"
+  ]
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# このリポジトリは core.hooksPath=.githooks で、PC 全体（global）の core.hooksPath を上書きする。
+# そのままだと global の pre-push（push 前の検査）が走らないので、あればここから同じ引数・標準入力で引き継ぎ、終了コードを返す。
+# global の pre-push は、検査のあとでリポジトリ本来の pre-push（このファイル）へ引き継ぎ直すことがある。
+# 印（GLOBAL_PRE_PUSH_CHAINED）が立っていればその往復なので、global へは戻らず、このリポジトリの仕事（今は無い）だけをする。
+[ -n "$GLOBAL_PRE_PUSH_CHAINED" ] && exit 0
+dir=$(git config --global --type=path --get core.hooksPath 2>/dev/null) || exit 0
+[ -n "$dir" ] || exit 0
+global="$dir/pre-push"
+[ -f "$global" ] && [ -x "$global" ] || exit 0
+[ "$global" -ef "$0" ] && exit 0
+GLOBAL_PRE_PUSH_CHAINED=1
+export GLOBAL_PRE_PUSH_CHAINED
+exec "$global" "$@"

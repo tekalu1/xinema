@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node scripts/lint-decisions.mjs --commit-msg "$1"

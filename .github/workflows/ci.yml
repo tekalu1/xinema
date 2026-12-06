@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# PR は、同じ PR に続けて押したときに古い実行を止める（見たいのは先端の状態だけ）。
+# main への push は止めない（後の push で、先の commit の結果が消えないように）。push は commit ごとに group を分ける。
+concurrency:
+  group: ci-${{ github.event_name }}-${{ (github.event_name == 'pull_request' && github.ref) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  decision-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      # フックの設定は CI では要らず、lint が使う依存だけ入れる
+      - run: npm ci --ignore-scripts
+      - name: Check the document tree and Git trailers
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            npm run lint:decisions -- --range "$BASE" "$HEAD"
+          else
+            npm run lint:decisions
+          fi
+
+  test:
+    needs: decision-ledger
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci
+      # プロダクトのビルドや言語の準備（Flutter・Python など）は、ここに足す
+      - run: npm test
+
+  # CI の結果は、このジョブ 1 つで見る（リリースの関所や PR の必須チェックを作るときも、これだけを指す）。ジョブや matrix を増やしても、見る側を直さなくてよい。
+  # needs が全部 success のときだけ走るので、落ちた・飛ばされたジョブがあればこのジョブは走らない。
+  # needs の一覧は、上のジョブ全部と一致させる。
+  test-summary:
+    needs: [decision-ledger, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "decision-ledger と test が通った"

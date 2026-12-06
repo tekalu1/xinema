@@ -1,0 +1,2 @@
+# シェルスクリプトのフックは CRLF だと sh が読めない。作業ツリーでも LF に固定する
+.githooks/* text eol=lf

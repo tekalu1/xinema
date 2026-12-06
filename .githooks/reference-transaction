@@ -1,0 +1,25 @@
+#!/bin/sh
+# 手元の main を、origin に在るコミットへの追いつき以外では動かさない（AGENTS.md「作業の流れ」）。
+# state が prepared のとき、refs/heads/main の更新（削除は除く）だけを見る。ほかの ref は何もせず通す。
+#   通す: (a) 新しいコミットが refs/remotes/origin/main に含まれる（pull --ff-only・origin/main への reset）
+#         (b) ALLOW_MAIN_UPDATE=1（人が意図して使うときだけ。回避の道具にしない）
+#         (c) refs/remotes/origin/main が無い（clone の直後・origin の無い環境）
+#   断る: それ以外（origin に無いコミットへ main を動かす commit・merge・早送り・reset・rebase）
+[ "$1" = prepared ] || exit 0
+[ "${ALLOW_MAIN_UPDATE:-}" = 1 ] && exit 0
+
+while read -r old new ref; do
+  [ "$ref" = refs/heads/main ] || continue
+  case $new in *[!0]*) ;; *) continue ;; esac   # new が全部 0 = main の削除は見ない
+  git rev-parse -q --verify refs/remotes/origin/main >/dev/null 2>&1 || exit 0
+  git merge-base --is-ancestor "$new" refs/remotes/origin/main 2>/dev/null && continue
+  {
+    echo "main の更新を断りました: $new は origin/main に無いコミットです。"
+    echo "main は push の直前にだけ動かします。作業は worktree のブランチで行い、"
+    echo "  git push origin HEAD:main   (worktree のブランチから出す)"
+    echo "  git pull --ff-only          (そのあと main を origin/main に追いつかせる)"
+    echo "意図して動かすときだけ ALLOW_MAIN_UPDATE=1 を付ける（push せずに置かない）。"
+  } >&2
+  exit 1
+done
+exit 0

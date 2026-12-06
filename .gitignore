@@ -1,0 +1,9 @@
+# 検討・実験用の使い捨て置き場（追跡しない）
+temporary/
+
+node_modules/
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
