@@ -110,7 +110,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
       '-i',
       '-',
     ]
-    if (opts.audio) args.push('-i', opts.audio, '-af', 'apad', '-c:a', 'aac', '-shortest')
+    if (opts.audio) args.push('-i', opts.audio, '-af', `apad=whole_dur=${total / fps}`, '-c:a', 'aac', '-t', String(total / fps))
     args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
 
     const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })

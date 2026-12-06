@@ -31,8 +31,8 @@ function smallComp() {
 }
 
 function probe(file: string) {
-  const json = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=index,codec_type,width,height,nb_frames', '-show_entries', 'format=duration', '-of', 'json', file], { encoding: 'utf8' })
-  return JSON.parse(json) as { streams: { codec_type: string; width?: number; height?: number; nb_frames?: string }[]; format: { duration: string } }
+  const json = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=index,codec_type,width,height,nb_frames,duration', '-show_entries', 'format=duration', '-of', 'json', file], { encoding: 'utf8' })
+  return JSON.parse(json) as { streams: { codec_type: string; width?: number; height?: number; nb_frames?: string; duration?: string }[]; format: { duration: string } }
 }
 
 function videoInfo(file: string) {
@@ -126,8 +126,10 @@ t('音が映像より短くても、映像は最後まで残る', async () => {
     await renderVideo(smallComp(), {}, { out, encoder: 'x264', audio: wav })
     const info = videoInfo(out)
     assert.equal(info.frames, DUR)
-    assert.ok(Math.abs(info.duration - DUR / FPS) < 0.1, `duration ${info.duration}`)
-    assert.equal(info.streams.filter((s) => s.codec_type === 'audio').length, 1)
+    // ファイルの長さも音の流れの長さも、映像の長さ ±1 コマに収まる
+    const audio = info.streams.find((s) => s.codec_type === 'audio')!
+    assert.ok(Math.abs(info.duration - DUR / FPS) <= 1 / FPS, `duration ${info.duration}`)
+    assert.ok(Math.abs(Number(audio.duration) - DUR / FPS) <= 1 / FPS, `audio duration ${audio.duration}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
