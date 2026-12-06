@@ -5,7 +5,7 @@ export { interpolate } from './interpolate.ts'
 export type { Extrapolate, InterpolateOptions } from './interpolate.ts'
 export { spring, springDuration, springPosition } from './spring.ts'
 export type { SpringConfig, SpringOptions } from './spring.ts'
-export { group, image, linearGradient, rect, seq, series, sound, text } from './nodes.ts'
+export { group, image, linearGradient, rect, seq, series, sound, text, video } from './nodes.ts'
 export { audioTracks, volumeSamples } from './audio.ts'
 export type { AudioTrack } from './audio.ts'
 export type {
@@ -24,10 +24,12 @@ export type {
   TextNode,
   TextShadow,
   TextStroke,
+  VideoFit,
+  VideoNode,
 } from './nodes.ts'
-export { collectImageSources, composition, compositionMeta, framesToSeconds, renderTree, resolveFrame, secondsToFrames } from './composition.ts'
+export { collectImageSources, collectVideoSources, composition, compositionMeta, framesToSeconds, renderTree, resolveFrame, secondsToFrames } from './composition.ts'
 export type { Composition, CompositionConfig, CompositionMeta, FontSpec } from './composition.ts'
-export { loadAssets } from './assets.ts'
-export type { AssetFailure, AssetStore, ImageSource, LoadedAssets, Platform } from './assets.ts'
-export { drawFrame, fitRect, gradientLine, shrinkFactor } from './draw.ts'
+export { loadAssets, videoTimeAt } from './assets.ts'
+export type { AssetFailure, AssetStore, ImageSource, LoadedAssets, Platform, VideoSource } from './assets.ts'
+export { drawFrame, fitRect, gradientLine, prepareFrame, shrinkFactor } from './draw.ts'
 export type { Canvas2D } from './draw.ts'

@@ -1,0 +1,29 @@
+// 試験用の動画を ffmpeg で作る（外から素材を持ち込まない）。
+import { execFile, spawnSync } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const run = promisify(execFile)
+
+export function hasFfmpeg(): boolean {
+  return spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0
+}
+
+/**
+ * 3 色の短い動画（10fps・64×48・3 秒）を作る。
+ * 0.0〜1.0 秒が赤、1.0〜2.0 秒が緑、2.0〜3.0 秒が青。
+ */
+export async function makeColorVideo(path: string): Promise<void> {
+  await run('ffmpeg', [
+    '-y', '-v', 'error',
+    '-f', 'lavfi', '-i', 'color=0xdd2222:s=64x48:r=10:d=1',
+    '-f', 'lavfi', '-i', 'color=0x22cc44:s=64x48:r=10:d=1',
+    '-f', 'lavfi', '-i', 'color=0x2233dd:s=64x48:r=10:d=1',
+    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1[v]',
+    '-map', '[v]', '-pix_fmt', 'yuv420p',
+    path,
+  ])
+}
+
+export const isRed = (r: number, g: number, b: number) => r > 150 && g < 110 && b < 110
+export const isGreen = (r: number, g: number, b: number) => g > 140 && r < 110 && b < 110
+export const isBlue = (r: number, g: number, b: number) => b > 150 && r < 110 && g < 110

@@ -1,8 +1,9 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, ImageNode, LinearGradient, Paint, RectNode, TextNode, Common } from './nodes.ts'
+import type { DrawNode, ImageNode, LinearGradient, Paint, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
 import type { AssetStore } from './assets.ts'
+import { videoTimeAt } from './assets.ts'
 
 /** 描くのに使う Canvas2D の部分（DOM の CanvasRenderingContext2D と Skia のどちらも満たす）。 */
 export interface Canvas2D {
@@ -110,7 +111,7 @@ function applyCommon(ctx: Canvas2D, c: Common, box: Box, anchor?: [number, numbe
   if (c.opacity !== undefined) ctx.globalAlpha *= c.opacity
 }
 
-type Env = { width: number; height: number; assets: AssetStore }
+type Env = { width: number; height: number; fps: number; assets: AssetStore }
 
 function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: number | undefined; height?: number | undefined }, env: Env): Box {
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
@@ -129,6 +130,8 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
       return drawRect(ctx, node, env)
     case 'image':
       return drawImageNode(ctx, node, env)
+    case 'video':
+      return drawVideoNode(ctx, node, env)
     case 'text':
       return drawText(ctx, node, env)
   }
@@ -160,6 +163,25 @@ function drawImageNode(ctx: Canvas2D, n: ImageNode, env: Env) {
   if (img) {
     const r = fitRect(n.fit ?? 'cover', img.width, img.height, box)
     ctx.drawImage(img as never, r.x, r.y, r.w, r.h)
+  } else {
+    drawPlaceholder(ctx, box, n.alt)
+  }
+  ctx.restore()
+}
+
+function drawVideoNode(ctx: Canvas2D, n: VideoNode, env: Env) {
+  const box = boxOf(n, env)
+  ctx.save()
+  applyCommon(ctx, n, box)
+  // 枠で切る（cover ではみ出る分は隠す）
+  ctx.beginPath()
+  ctx.rect(box.x, box.y, box.w, box.h)
+  ctx.clip()
+  const src = env.assets.video(n.src)
+  const frame = src?.image
+  if (src && frame) {
+    const r = fitRect(n.fit ?? 'cover', src.width, src.height, box)
+    ctx.drawImage(frame as never, r.x, r.y, r.w, r.h)
   } else {
     drawPlaceholder(ctx, box, n.alt)
   }
@@ -280,8 +302,8 @@ export function drawFrame<P>(
   frame: number,
   assets: AssetStore,
 ): void {
-  const { width, height } = compositionMeta(comp, props)
-  const env: Env = { width, height, assets }
+  const { width, height, fps } = compositionMeta(comp, props)
+  const env: Env = { width, height, fps, assets }
   const bg = comp.background ?? '#000000'
   ctx.save()
   ctx.globalAlpha = 1
@@ -290,4 +312,34 @@ export function drawFrame<P>(
   ctx.fillRect(0, 0, width, height)
   for (const node of resolveFrame(comp, props, frame)) drawNode(ctx, node, env)
   ctx.restore()
+}
+
+/**
+ * コマ `frame` を描く前に、動画の絵をそのコマの時刻に合わせる（非同期）。
+ * `drawFrame` の直前に呼ぶ。書き出し（2a）・再生機（2c）の両方が使う入口。
+ */
+export async function prepareFrame<P>(
+  comp: Composition<P>,
+  props: P,
+  frame: number,
+  assets: AssetStore,
+): Promise<void> {
+  const { width, height, fps } = compositionMeta(comp, props)
+  const env: Env = { width, height, fps, assets }
+  const jobs: Promise<void>[] = []
+  for (const node of resolveFrame(comp, props, frame)) collectVideoJobs(node, env, jobs)
+  await Promise.all(jobs)
+}
+
+function collectVideoJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): void {
+  if (node.type === 'group') {
+    for (const c of node.children) collectVideoJobs(c as DrawNode, env, jobs)
+    return
+  }
+  if (node.type !== 'video') return
+  const src = env.assets.video(node.src)
+  if (!src) return
+  const box = boxOf(node, env)
+  const t = videoTimeAt(node, node.at ?? 0, env.fps, src.duration)
+  jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }))
 }

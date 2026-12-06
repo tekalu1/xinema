@@ -79,7 +79,7 @@ function resolveNode(node: Node, frame: number, out: DrawNode[]): void {
     case 'sound':
       return // 音は描かない（audioTracks が受け持つ）
     default:
-      out.push(node)
+      out.push(node.type === 'video' ? { ...node, at: frame } : node)
   }
 }
 
@@ -88,6 +88,15 @@ export function collectImageSources(nodes: readonly DrawNode[], into: Set<string
   for (const n of nodes) {
     if (n.type === 'image') into.add(n.src)
     else if (n.type === 'group') collectImageSources(n.children as DrawNode[], into)
+  }
+  return into
+}
+
+/** コマの木から、使う動画の URL を集める。 */
+export function collectVideoSources(nodes: readonly DrawNode[], into: Set<string> = new Set()): Set<string> {
+  for (const n of nodes) {
+    if (n.type === 'video') into.add(n.src)
+    else if (n.type === 'group') collectVideoSources(n.children as DrawNode[], into)
   }
   return into
 }

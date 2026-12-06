@@ -88,6 +88,32 @@ export type TextNode = {
   readonly shrinkToFit?: boolean
 } & Common
 
+export type VideoFit = 'cover' | 'contain'
+
+export type VideoNode = {
+  readonly type: 'video'
+  readonly src: string
+  /** 枠。既定は画面いっぱい。 */
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  /** 枠への収め方。既定は cover（はみ出る分は枠で切る）。 */
+  readonly fit?: VideoFit
+  /** 動画のうち使う区間 [始めの秒, 終わりの秒]。終わりは省くと動画の終わりまで。 */
+  readonly trim?: readonly [number, number?]
+  /** 区間の終わりに来たら始めに戻る。 */
+  readonly loop?: boolean
+  /** 再生の速さ。既定 1。 */
+  readonly playbackRate?: number
+  /** 音を使わないか。既定 true（動画の中の音は今は扱わない。false は audioTracks が拾う目印）。 */
+  readonly muted?: boolean
+  /** 読み込みに失敗したとき、代わりの枠に出す文字。 */
+  readonly alt?: string
+  /** 解いたあとに付く、そのコマ（区間の中では 0 始まり）。`video()` では付けない。 */
+  readonly at?: number
+} & Common
+
 /** 時間の区間。`from`（親の時間で数える）から `duration` コマのあいだだけ中身を描き、中では 0 から数える。 */
 export type SeqNode = {
   readonly type: 'seq'
@@ -119,10 +145,10 @@ export type SoundNode = {
   readonly loop?: boolean
 }
 
-export type Node = GroupNode | RectNode | ImageNode | TextNode | SeqNode | SeriesNode | SoundNode
+export type Node = GroupNode | RectNode | ImageNode | TextNode | VideoNode | SeqNode | SeriesNode | SoundNode
 
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
-export type DrawNode = GroupNode | RectNode | ImageNode | TextNode
+export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | VideoNode
 
 export function linearGradient(angle: number, stops: readonly GradientStop[]): LinearGradient {
   return { type: 'linear', angle, stops }
@@ -158,7 +184,12 @@ export function sound(src: string, props: Omit<SoundNode, 'type' | 'src'> = {}):
   return { type: 'sound', src, ...props }
 }
 
-export type SeqOptions ={ from?: number; offset?: number }
+/** 動画。`seq` の中では区間の始まりが動画の 0 秒（`trim` があればその始め）になる。 */
+export function video(src: string, props: Omit<VideoNode, 'type' | 'src' | 'at'> = {}): VideoNode {
+  return { type: 'video', src, ...props }
+}
+
+export type SeqOptions = { from?: number; offset?: number }
 
 /** 区間。`seq(90, (f) => …)` は 0〜89 コマ目のあいだ描き、中では f が 0 から数える。 */
 export function seq(

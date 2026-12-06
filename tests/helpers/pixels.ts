@@ -3,7 +3,7 @@ import type { Composition } from '../../src/index.ts'
 import { compositionMeta, drawFrame } from '../../src/index.ts'
 import type { AssetStore, Canvas2D } from '../../src/index.ts'
 
-export const noAssets: AssetStore = { image: () => undefined }
+export const noAssets: AssetStore = { image: () => undefined, video: () => undefined }
 
 export type Shot = {
   width: number

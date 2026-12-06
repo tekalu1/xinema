@@ -1,0 +1,172 @@
+// 動画ノード（Node: ffmpeg デコード）。試験の動画は試験の中で ffmpeg で作る。
+// ffmpeg が無い環境では飛ばす（CI の Linux では走る）。
+import { after, before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { composition, seq, video } from '../src/index.ts'
+import type { Composition, LoadedAssets, Platform, VideoSource } from '../src/index.ts'
+import { loadAssets, nodePlatform, prepareFrame } from '../src/node.ts'
+import { activeFfmpegProcesses } from '../src/video-node.ts'
+import { scan, shoot } from './helpers/pixels.ts'
+import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo } from './helpers/video.ts'
+
+const ff = hasFfmpeg()
+const opt = { skip: ff ? false : 'ffmpeg が見つからない', timeout: 60_000 }
+
+let dir: string
+let clip: string
+
+before(async () => {
+  if (!ff) return
+  dir = await mkdtemp(join(tmpdir(), 'xinema-video-'))
+  clip = join(dir, 'clip.mp4')
+  await makeColorVideo(clip)
+})
+after(async () => {
+  if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+})
+
+/** 10fps・64×48 の場面（動画と同じ速さ・大きさ）。 */
+function comp(duration: number, child: () => ReturnType<typeof video> | ReturnType<typeof seq>): Composition<Record<string, never>> {
+  return composition({ width: 64, height: 48, fps: 10, duration, render: child })
+}
+
+/** コマの中央の画素を取る（prepare → drawFrame）。 */
+async function centerPixel(c: Composition<Record<string, never>>, assets: LoadedAssets, frame: number) {
+  await prepareFrame(c, {}, frame, assets)
+  const s = shoot(c, {}, frame, assets)
+  const [r, g, b] = s.px(32, 24)
+  return { r, g, b, shot: s }
+}
+
+test('loadAssets: 動画を 1 回ずつ読み、読めない動画は failures に残る', opt, async () => {
+  const calls: string[] = []
+  const platform: Platform = {
+    ...nodePlatform,
+    loadVideo: async (src: string): Promise<VideoSource> => {
+      calls.push(src)
+      return nodePlatform.loadVideo!(src)
+    },
+  }
+  const c = comp(30, () => seq(30, video(clip)))
+  const assets = await loadAssets(c, {}, platform)
+  assert.deepEqual(calls, [clip])
+  assert.ok(assets.video(clip))
+  const d = assets.video(clip)?.duration ?? 0
+  assert.ok(Math.abs(d - 3) < 0.15, `動画の長さが 3 秒ではない (${d})`)
+
+  const bad = comp(30, () => video(join(dir, 'gone.mp4')))
+  const badAssets = await loadAssets(bad, {}, nodePlatform)
+  assert.equal(badAssets.failures.length, 1)
+  assert.equal(badAssets.failures[0]?.kind, 'video')
+  await assets.dispose()
+  await badAssets.dispose()
+})
+
+test('コマ N に、動画の期待するコマの色が描かれる', opt, async () => {
+  const c = comp(30, () => video(clip))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    for (const [f, pred, name] of [[5, isRed, '赤'], [15, isGreen, '緑'], [25, isBlue, '青']] as const) {
+      const { r, g, b, shot } = await centerPixel(c, assets, f)
+      assert.ok(pred(r, g, b), `コマ ${f}: ${name} のはずが (${r},${g},${b})`)
+      // 画面全体がその色で覆われていること
+      const k = scan(shot, pred)
+      assert.ok(k.count > 64 * 48 * 0.9, `コマ ${f}: ${name} の面積が足りない (${k.count})`)
+    }
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('seq の中では区間の始まりが動画の 0 秒になる', opt, async () => {
+  const c = comp(30, () => seq(15, video(clip), { from: 10 }))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    const a = await centerPixel(c, assets, 14) // 区間の中では 4 → 0.4 秒（赤）
+    assert.ok(isRed(a.r, a.g, a.b), `コマ 14: 赤のはずが (${a.r},${a.g},${a.b})`)
+    const b = await centerPixel(c, assets, 20) // 区間の中では 10 → 1.0 秒（緑）
+    assert.ok(isGreen(b.r, b.g, b.b), `コマ 20: 緑のはずが (${b.r},${b.g},${b.b})`)
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('trim の始めが動画の 0 秒になる', opt, async () => {
+  const c = comp(30, () => video(clip, { trim: [1.0] }))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    const p = await centerPixel(c, assets, 5) // 1.0 + 0.5 = 1.5 秒（緑）
+    assert.ok(isGreen(p.r, p.g, p.b), `緑のはずが (${p.r},${p.g},${p.b})`)
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('loop: 区間の終わりで始めに戻る', opt, async () => {
+  const c = comp(30, () => video(clip, { trim: [0, 1], loop: true }))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    const p = await centerPixel(c, assets, 15) // 1.5 秒 → 1 秒の区間を回って 0.5 秒（赤）
+    assert.ok(isRed(p.r, p.g, p.b), `赤のはずが (${p.r},${p.g},${p.b})`)
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('playbackRate: 速さだけ時間が進む', opt, async () => {
+  const c = comp(30, () => video(clip, { playbackRate: 2 }))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    const a = await centerPixel(c, assets, 6) // 1.2 秒（緑）
+    assert.ok(isGreen(a.r, a.g, a.b), `緑のはずが (${a.r},${a.g},${a.b})`)
+    const b = await centerPixel(c, assets, 12) // 2.4 秒（青）
+    assert.ok(isBlue(b.r, b.g, b.b), `青のはずが (${b.r},${b.g},${b.b})`)
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('前へ戻る seek でも正しいコマになる', opt, async () => {
+  const c = comp(30, () => video(clip))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    const b1 = await centerPixel(c, assets, 25)
+    assert.ok(isBlue(b1.r, b1.g, b1.b))
+    const r = await centerPixel(c, assets, 5) // 戻る（ffmpeg の開き直し）
+    assert.ok(isRed(r.r, r.g, r.b), `赤のはずが (${r.r},${r.g},${r.b})`)
+    const b2 = await centerPixel(c, assets, 25) // また進む
+    assert.ok(isBlue(b2.r, b2.g, b2.b), `青のはずが (${b2.r},${b2.g},${b2.b})`)
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('dispose で ffmpeg が残らない', opt, async () => {
+  const c = comp(30, () => video(clip))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  await prepareFrame(c, {}, 0, assets)
+  assert.ok(activeFfmpegProcesses() > 0, 'ffmpeg が動いていない')
+  await assets.dispose()
+  const deadline = Date.now() + 5000
+  while (activeFfmpegProcesses() > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.equal(activeFfmpegProcesses(), 0, 'ffmpeg が残っている')
+})
+
+test('読めない動画は代わりの枠で描ける', opt, async () => {
+  const c = comp(30, () => video(join(dir, 'gone.mp4'), { alt: 'x' }))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    assert.equal(assets.failures.length, 1)
+    await prepareFrame(c, {}, 0, assets)
+    const s = shoot(c, {}, 0, assets)
+    const [r, , b] = s.px(32, 24)
+    assert.ok(r > 10 && b > 30, '代わりの枠が出ていない')
+  } finally {
+    await assets.dispose()
+  }
+})

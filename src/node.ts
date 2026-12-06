@@ -4,10 +4,11 @@ import { fileURLToPath } from 'node:url'
 import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas'
 import type { Composition, FontSpec } from './composition.ts'
 import { compositionMeta } from './composition.ts'
-import type { Platform, ImageSource } from './assets.ts'
+import type { Platform, ImageSource, VideoSource } from './assets.ts'
 import { loadAssets } from './assets.ts'
+import { loadVideoWithFfmpeg } from './video-node.ts'
 import type { Canvas2D } from './draw.ts'
-import { drawFrame } from './draw.ts'
+import { drawFrame, prepareFrame } from './draw.ts'
 
 async function readSource(src: string): Promise<Buffer> {
   if (/^https?:\/\//i.test(src)) {
@@ -27,6 +28,9 @@ export const nodePlatform: Platform = {
     const key = GlobalFonts.register(await readSource(font.src), font.family)
     if (!key) throw new Error(`フォントを登録できなかった: ${font.src}`)
   },
+  async loadVideo(src): Promise<VideoSource> {
+    return loadVideoWithFfmpeg(src)
+  },
 }
 
 /** コマ用の canvas を作る（Skia）。`canvas.data()` で生の画素（RGBA）を取り出せる。 */
@@ -39,6 +43,6 @@ export function createFrameCanvas<P>(comp: Composition<P>, props: P) {
 export { mixAudio, renderAudio, sampleAt } from './export-audio.ts'
 export type { MixedAudio, MixOptions, RenderAudioOptions } from './export-audio.ts'
 
-export { loadAssets, drawFrame }
+export { loadAssets, drawFrame, prepareFrame }
 export { renderVideo, joinChunks } from './export.ts'
 export type { RenderVideoOptions, Encoder } from './export.ts'
