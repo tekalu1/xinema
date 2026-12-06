@@ -95,6 +95,9 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     ff.on('error', reject)
     ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg が ${code} で終わった: ${Buffer.concat(stderr).toString('utf8').trim()}`))))
   })
+  // 中断で ffmpeg が先に死ぬと stdin への write が EPIPE で落ちる。エラーは ffmpegDone 側で受けるので、ここでは記録だけする
+  let stdinError: unknown
+  ff.stdin!.on('error', (e) => (stdinError = e))
 
   const onAbort = () => ff.kill('SIGKILL')
   opts.signal?.addEventListener('abort', onAbort, { once: true })
@@ -113,11 +116,14 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
       drawFrame(ctx, comp, props, f, assets)
       // 次のコマを描く間に前の画素が変わらないよう、画素は写してから渡す
       const buf = Buffer.from(canvas.data())
+      if (opts.signal?.aborted) throw new RenderAbortError()
+      if (stdinError) throw stdinError
       await Promise.race([
         (async () => {
           if (!ff.stdin!.write(buf)) await new Promise<void>((r) => ff.stdin!.once('drain', r))
         })(),
         aborted,
+        ffmpegDone,
       ])
       done++
       opts.onProgress?.(done, total)
@@ -128,7 +134,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
   } catch (error) {
     ff.kill('SIGKILL')
     await ffmpegDone.catch(() => {})
-    throw error
+    throw opts.signal?.aborted ? new RenderAbortError() : error
   } finally {
     opts.signal?.removeEventListener('abort', onAbort)
     await rm(tmp, { force: true })
