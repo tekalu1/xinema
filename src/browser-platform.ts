@@ -2,6 +2,9 @@
 import type { FontSpec } from './composition.ts'
 import type { Platform, ImageSource, VideoSource } from './assets.ts'
 
+/** seeked のあとに rVFC（絵が出た合図）を待つ上限（ミリ秒）。 */
+const RVFC_WAIT_MS = 100
+
 /** `<video>` に包んだ VideoSource。`seek` でコマを合わせ、`play` で再生に任せる（再生機用）。 */
 class BrowserVideoSource implements VideoSource {
   readonly width: number
@@ -69,8 +72,18 @@ class BrowserVideoSource implements VideoSource {
       }
       const rvfc = (el as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number })
         .requestVideoFrameCallback
-      // seeked（時刻が合わさった）のあと、あれば rVFC（絵がそろった）を 1 回待つ
-      el.addEventListener('seeked', () => (rvfc ? rvfc.call(el, fin) : fin()), { once: true })
+      // seeked（時刻が合わさった）のあと、あれば rVFC（絵がそろった）を 1 回待つ。
+      // rVFC は `<video>` が画面に出されないと来ないことがあり（非表示・隠れた窓）、
+      // 待ち続けると保険の 4 秒まで再生が止まる。seeked の時点で絵はそろっているので、短く打ち切る。
+      el.addEventListener(
+        'seeked',
+        () => {
+          if (!rvfc) return fin()
+          rvfc.call(el, fin)
+          setTimeout(fin, RVFC_WAIT_MS)
+        },
+        { once: true },
+      )
       // コールバックが来ないときの保険
       setTimeout(fin, 4000)
     })

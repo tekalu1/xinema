@@ -44,8 +44,46 @@ try {
 }
 </script>`
 
+// rVFC（絵が出た合図）が来ない環境（非表示の <video>・隠れた窓）でも、seek が長く止まらないこと。
+const RVFC_PAGE = `<!doctype html><meta charset="utf-8"><title>xinema</title>
+<script type="module">
+import { composition, video } from '/src/index.ts'
+import { browserPlatform, loadAssets, prepareFrame } from '/src/browser.ts'
+const post = (o) => fetch('/result', { method: 'POST', body: JSON.stringify(o) })
+try {
+  HTMLVideoElement.prototype.requestVideoFrameCallback = () => 0
+  const comp = composition({ width: 64, height: 48, fps: 10, duration: 30, render: () => video('/clip.mp4') })
+  const assets = await loadAssets(comp, {}, browserPlatform)
+  const t0 = performance.now()
+  await prepareFrame(comp, {}, 15, assets)
+  const ms = performance.now() - t0
+  await assets.dispose()
+  await post({ failures: assets.failures.length, ms })
+} catch (e) {
+  await post({ error: String(e && e.stack || e) })
+}
+</script>`
+
 const chrome = findChrome()
-const skip = !ff ? 'ffmpeg が見つからない' : chrome ? false : 'Chrome が見つからない'
+const skip =!ff ? 'ffmpeg が見つからない' : chrome ? false : 'Chrome が見つからない'
+
+test('動画ノード: rVFC が来なくても seek は保険の 4 秒まで待たない', { skip, timeout: 120_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xinema-video-rvfc-'))
+  try {
+    const clip = join(dir, 'clip.mp4')
+    await makeColorVideo(clip)
+    const got = await runInChrome<{ error?: string; failures: number; ms: number }>(chrome as string, {
+      page: RVFC_PAGE,
+      path: '/',
+      files: { '/clip.mp4': { type: 'video/mp4', body: await readFile(clip) } },
+    })
+    assert.equal(got.error, undefined, got.error)
+    assert.equal(got.failures, 0)
+    assert.ok(got.ms < 2000, `seek に ${Math.round(got.ms)}ms かかった（rVFC を待ち続けている）`)
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+  }
+})
 
 test('動画ノード: ブラウザーと Node で同じコマが同じ見た目になる（SSIM）', { skip, timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'xinema-video-browser-'))
