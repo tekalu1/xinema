@@ -72,37 +72,9 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
   // `out` と同じ場所に一時ファイルを作る（置き換えが rename で済むように）
   const tmp = join(dirname(opts.out), `.xinema-${process.pid}-${Math.random().toString(36).slice(2)}.mp4`)
 
-  const args = [
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-y',
-    '-f',
-    'rawvideo',
-    '-pix_fmt',
-    'rgba',
-    '-s',
-    `${width}x${height}`,
-    '-r',
-    String(fps),
-    '-i',
-    '-',
-  ]
-  if (opts.audio) args.push('-i', opts.audio, '-af', 'apad', '-c:a', 'aac', '-shortest')
-  args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
-
-  const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
-  const stderr: Buffer[] = []
-  ff.stderr!.on('data', (d: Buffer) => stderr.push(d))
-  const ffmpegDone = new Promise<void>((resolve, reject) => {
-    ff.on('error', reject)
-    ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg が ${code} で終わった: ${Buffer.concat(stderr).toString('utf8').trim()}`))))
-  })
-  // 中断で ffmpeg が先に死ぬと stdin への write が EPIPE で落ちる。エラーは ffmpegDone 側で受けるので、ここでは記録だけする
-  let stdinError: unknown
-  ff.stdin!.on('error', (e) => (stdinError = e))
-
   // 中断したとき ffmpeg が生き残らないよう殺し、待っている側には AbortError で返す
+  let killFFmpeg: () => void = () => {}
+  let ffmpegGone: Promise<void> = Promise.resolve()
   let rejectAborted: () => void = () => {}
   const aborted = new Promise<never>((_, reject) => {
     rejectAborted = () => reject(new RenderAbortError())
@@ -111,14 +83,50 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
   // Promise.race に入る前に投げる道（loadAssets ・最初のコマの前の中断）でも unhandled rejection にしない
   aborted.catch(() => {})
   const onAbort = () => {
-    ff.kill('SIGKILL')
+    killFFmpeg()
     rejectAborted()
   }
   opts.signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
+    // 素材は ffmpeg を起こす前に読む（読んでいる間に ffmpeg を待たせない・読み込みに失敗しても ffmpeg は要らない）
     const assets = await loadAssets(comp, props, nodePlatform)
     const { canvas, ctx } = createFrameCanvas(comp, props)
+    if (opts.signal?.aborted) throw new RenderAbortError()
+
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgba',
+      '-s',
+      `${width}x${height}`,
+      '-r',
+      String(fps),
+      '-i',
+      '-',
+    ]
+    if (opts.audio) args.push('-i', opts.audio, '-af', 'apad', '-c:a', 'aac', '-shortest')
+    args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
+
+    const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
+    killFFmpeg = () => ff.kill('SIGKILL')
+    const stderr: Buffer[] = []
+    ff.stderr!.on('data', (d: Buffer) => stderr.push(d))
+    const ffmpegDone = new Promise<void>((resolve, reject) => {
+      ff.on('error', reject)
+      ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg が ${code} で終わった: ${Buffer.concat(stderr).toString('utf8').trim()}`))))
+    })
+    // 中断で ffmpeg が先に死ぬとき、受け手が付く前に reject しても unhandled rejection にしない
+    ffmpegGone = ffmpegDone.catch(() => {})
+    // 中断で ffmpeg が先に死ぬと stdin への write が EPIPE で落ちる。エラーは ffmpegDone 側で受けるので、ここでは記録だけする
+    let stdinError: unknown
+    ff.stdin!.on('error', (e) => (stdinError = e))
+
     let done = 0
     for (let f = from; f < to; f++) {
       drawFrame(ctx, comp, props, f, assets)
@@ -140,8 +148,8 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     await Promise.race([ffmpegDone, aborted])
     await rename(tmp, opts.out)
   } catch (error) {
-    ff.kill('SIGKILL')
-    await ffmpegDone.catch(() => {})
+    killFFmpeg()
+    await ffmpegGone
     throw opts.signal?.aborted ? new RenderAbortError() : error
   } finally {
     opts.signal?.removeEventListener('abort', onAbort)

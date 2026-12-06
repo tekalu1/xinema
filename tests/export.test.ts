@@ -6,8 +6,9 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { composition, rect, text, seq } from '../src/index.ts'
+import { composition, rect, text, seq, image } from '../src/index.ts'
 import { renderVideo, joinChunks } from '../src/node.ts'
+import { createServer } from 'node:http'
 
 const haveFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0 && spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0
 const t = (name: string, fn: () => Promise<void>) => test(name, { skip: !haveFfmpeg && 'ffmpeg が無い' }, fn)
@@ -163,6 +164,68 @@ t('audio を渡すと音の流れが 1 本入る', async () => {
     assert.equal(p.streams.filter((s) => s.codec_type === 'audio').length, 1)
     assert.equal(p.streams.filter((s) => s.codec_type === 'video').length, 1)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// 1×1 の PNG。画像ノードの素材として、遅れて返す試験用サーバーが返す
+const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+
+type SlowServer = { url: string; close: () => Promise<void> }
+
+/** `delayMs` 遅れて画像を返す試験用の HTTP サーバー。 */
+async function slowImageServer(delayMs: number): Promise<SlowServer> {
+  const server = createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(PNG_1PX)
+    }, delayMs)
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const { port } = server.address() as { port: number }
+  return {
+    url: `http://127.0.0.1:${port}/bg.png`,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  }
+}
+
+function imageComp(bg: string) {
+  return composition({
+    width: 160,
+    height: 90,
+    fps: FPS,
+    duration: 20,
+    render: () => [seq(20, () => image(bg))],
+  })
+}
+
+t('素材の読み込みの途中で止める: AbortError で返り、落ちない・残らない', async () => {
+  const dir = tmpdirPath()
+  const srv = await slowImageServer(1000)
+  try {
+    const out = join(dir, 'slow.mp4')
+    const ac = new AbortController()
+    const p = renderVideo(imageComp(srv.url), {}, { out, encoder: 'x264', signal: ac.signal })
+    setTimeout(() => ac.abort(), 300)
+    await assert.rejects(p, (e: Error) => e.name === 'AbortError')
+    assert.equal(existsSync(out), false)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-')).length, 0)
+  } finally {
+    await srv.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('素材の読み込みのあと ffmpeg がすぐ失敗しても、エラーで返り落ちない', async () => {
+  const dir = tmpdirPath()
+  const srv = await slowImageServer(500)
+  try {
+    const out = join(dir, 'noaudio.mp4')
+    // audio に無いファイルを渡すと ffmpeg は起動直後に終わる。書き込み側のエラーで返ること（プロセスは落ちない）
+    await assert.rejects(renderVideo(imageComp(srv.url), {}, { out, encoder: 'x264', audio: join(dir, 'missing.wav') }))
+    assert.equal(existsSync(out), false)
+  } finally {
+    await srv.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })
