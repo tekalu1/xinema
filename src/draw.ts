@@ -1,0 +1,293 @@
+// 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
+import type { Composition } from './composition.ts'
+import { compositionMeta, resolveFrame } from './composition.ts'
+import type { DrawNode, ImageNode, LinearGradient, Paint, RectNode, TextNode, Common } from './nodes.ts'
+import type { AssetStore } from './assets.ts'
+
+/** 描くのに使う Canvas2D の部分（DOM の CanvasRenderingContext2D と Skia のどちらも満たす）。 */
+export interface Canvas2D {
+  save(): void
+  restore(): void
+  translate(x: number, y: number): void
+  scale(x: number, y: number): void
+  rotate(radians: number): void
+  beginPath(): void
+  moveTo(x: number, y: number): void
+  lineTo(x: number, y: number): void
+  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void
+  closePath(): void
+  rect(x: number, y: number, w: number, h: number): void
+  clip(): void
+  fill(): void
+  fillRect(x: number, y: number, w: number, h: number): void
+  fillText(text: string, x: number, y: number): void
+  strokeText(text: string, x: number, y: number): void
+  measureText(text: string): { width: number }
+  drawImage(image: never, dx: number, dy: number, dw: number, dh: number): void
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): { addColorStop(offset: number, color: string): void }
+  globalAlpha: number
+  fillStyle: unknown
+  strokeStyle: unknown
+  lineWidth: number
+  lineJoin: 'round' | 'bevel' | 'miter'
+  font: string
+  textAlign: 'left' | 'right' | 'center' | 'start' | 'end'
+  textBaseline: 'alphabetic' | 'top' | 'hanging' | 'middle' | 'ideographic' | 'bottom'
+  shadowColor: string
+  shadowBlur: number
+  shadowOffsetX: number
+  shadowOffsetY: number
+}
+
+type Box = { x: number; y: number; w: number; h: number }
+
+/** `cover`・`contain`・`fill` で、素材を枠のどこにどの大きさで置くか。枠の中心に置く。 */
+export function fitRect(
+  fit: 'cover' | 'contain' | 'fill',
+  srcW: number,
+  srcH: number,
+  box: Box,
+): Box {
+  if (fit === 'fill') return { ...box }
+  const k = fit === 'cover' ? Math.max(box.w / srcW, box.h / srcH) : Math.min(box.w / srcW, box.h / srcH)
+  const w = srcW * k
+  const h = srcH * k
+  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }
+}
+
+/** CSS の linear-gradient と同じ向きで、枠いっぱいの線を決める。 */
+export function gradientLine(angleDeg: number, box: Box): [number, number, number, number] {
+  const a = (angleDeg * Math.PI) / 180
+  const dx = Math.sin(a)
+  const dy = -Math.cos(a)
+  const half = (Math.abs(box.w * dx) + Math.abs(box.h * dy)) / 2
+  const cx = box.x + box.w / 2
+  const cy = box.y + box.h / 2
+  return [cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half]
+}
+
+function paintOf(ctx: Canvas2D, paint: Paint, box: Box): unknown {
+  if (typeof paint === 'string') return paint
+  return gradientOf(ctx, paint, box)
+}
+
+function gradientOf(ctx: Canvas2D, g: LinearGradient, box: Box) {
+  const [x0, y0, x1, y1] = gradientLine(g.angle, box)
+  const grad = ctx.createLinearGradient(x0, y0, x1, y1)
+  for (const [offset, color] of g.stops) grad.addColorStop(offset, color)
+  return grad
+}
+
+function roundedRectPath(ctx: Canvas2D, x: number, y: number, w: number, h: number, r: number) {
+  const k = Math.max(0, Math.min(r, w / 2, h / 2))
+  ctx.beginPath()
+  if (k === 0) {
+    ctx.rect(x, y, w, h)
+    return
+  }
+  ctx.moveTo(x + k, y)
+  ctx.arcTo(x + w, y, x + w, y + h, k)
+  ctx.arcTo(x + w, y + h, x, y + h, k)
+  ctx.arcTo(x, y + h, x, y, k)
+  ctx.arcTo(x, y, x + w, y, k)
+  ctx.closePath()
+}
+
+/** 共通の指定（移動・回転・拡大・透明度）を掛ける。呼び出し側が save / restore する。 */
+function applyCommon(ctx: Canvas2D, c: Common, box: Box, anchor?: [number, number]) {
+  if (c.translate) ctx.translate(c.translate[0], c.translate[1])
+  const [fx, fy] = c.origin ?? [0.5, 0.5]
+  const ox = anchor ? anchor[0] : box.x + box.w * fx
+  const oy = anchor ? anchor[1] : box.y + box.h * fy
+  const scale = c.scale ?? 1
+  const rotate = c.rotate ?? 0
+  if (scale !== 1 || rotate !== 0) {
+    ctx.translate(ox, oy)
+    if (rotate !== 0) ctx.rotate((rotate * Math.PI) / 180)
+    if (scale !== 1) ctx.scale(scale, scale)
+    ctx.translate(-ox, -oy)
+  }
+  if (c.opacity !== undefined) ctx.globalAlpha *= c.opacity
+}
+
+type Env = { width: number; height: number; assets: AssetStore }
+
+function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: number | undefined; height?: number | undefined }, env: Env): Box {
+  return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
+}
+
+function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
+  switch (node.type) {
+    case 'group': {
+      ctx.save()
+      applyCommon(ctx, node, { x: 0, y: 0, w: env.width, h: env.height })
+      for (const c of node.children) drawNode(ctx, c as DrawNode, env)
+      ctx.restore()
+      return
+    }
+    case 'rect':
+      return drawRect(ctx, node, env)
+    case 'image':
+      return drawImageNode(ctx, node, env)
+    case 'text':
+      return drawText(ctx, node, env)
+  }
+}
+
+function drawRect(ctx: Canvas2D, n: RectNode, env: Env) {
+  const box = boxOf(n, env)
+  ctx.save()
+  applyCommon(ctx, n, box)
+  ctx.fillStyle = paintOf(ctx, n.fill, box)
+  if (n.radius) {
+    roundedRectPath(ctx, box.x, box.y, box.w, box.h, n.radius)
+    ctx.fill()
+  } else {
+    ctx.fillRect(box.x, box.y, box.w, box.h)
+  }
+  ctx.restore()
+}
+
+function drawImageNode(ctx: Canvas2D, n: ImageNode, env: Env) {
+  const box = boxOf(n, env)
+  ctx.save()
+  applyCommon(ctx, n, box)
+  // 枠で切る（cover ではみ出る分を隠す）
+  ctx.beginPath()
+  ctx.rect(box.x, box.y, box.w, box.h)
+  ctx.clip()
+  const img = env.assets.image(n.src)
+  if (img) {
+    const r = fitRect(n.fit ?? 'cover', img.width, img.height, box)
+    ctx.drawImage(img as never, r.x, r.y, r.w, r.h)
+  } else {
+    drawPlaceholder(ctx, box, n.alt)
+  }
+  ctx.restore()
+}
+
+/** 素材が読めないときの代わり（グラデーションと、あれば代わりの文字）。 */
+function drawPlaceholder(ctx: Canvas2D, box: Box, alt?: string) {
+  ctx.fillStyle = gradientOf(ctx, { type: 'linear', angle: 160, stops: [[0, '#3a3f63'], [1, '#14162a']] }, box)
+  ctx.fillRect(box.x, box.y, box.w, box.h)
+  if (alt) {
+    ctx.fillStyle = 'rgba(255,255,255,0.7)'
+    ctx.font = `600 ${Math.round(Math.min(box.w, box.h) * 0.05)}px sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(alt, box.x + box.w / 2, box.y + box.h / 2)
+  }
+}
+
+function fontString(n: TextNode, size: number): string {
+  const fam = /[",]/.test(n.font) ? n.font : `"${n.font}"`
+  return `${n.weight ?? 400} ${size}px ${fam}`
+}
+
+type Line = { text: string; color: string }
+
+function normalizeLines(n: TextNode): Line[] {
+  const out: Line[] = []
+  const base = n.color ?? '#ffffff'
+  for (const l of n.lines) {
+    const t = typeof l === 'string' ? l : l.text
+    const color = typeof l === 'string' ? base : (l.color ?? base)
+    for (const part of t.split('\n')) out.push({ text: part, color })
+  }
+  return out
+}
+
+/** 文字の大きさを `maxWidth` に収めるための倍率（1 以下）。 */
+export function shrinkFactor(widths: readonly number[], maxWidth: number): number {
+  const widest = Math.max(0, ...widths)
+  return widest > maxWidth && widest > 0 ? maxWidth / widest : 1
+}
+
+function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
+  const lines = normalizeLines(n)
+  if (lines.length === 0) return
+  const x = n.x ?? env.width / 2
+  const y = n.y ?? env.height / 2
+  const align = n.align ?? 'center'
+
+  ctx.save()
+  // 拡大・回転の中心は置いた位置
+  applyCommon(ctx, n, { x, y, w: 0, h: 0 }, [x, y])
+
+  let size = n.size
+  ctx.font = fontString(n, size)
+  if (n.shrinkToFit && n.maxWidth !== undefined) {
+    const k = shrinkFactor(lines.map((l) => ctx.measureText(l.text).width), n.maxWidth)
+    if (k < 1) {
+      size = n.size * k
+      ctx.font = fontString(n, size)
+    }
+  }
+  const lineH = size * (n.lineHeight ?? 1.05)
+  const top = y - ((lines.length - 1) * lineH) / 2
+  ctx.textAlign = align
+  ctx.textBaseline = 'middle'
+
+  const stroke = n.stroke
+  const behind = stroke?.behind ?? true
+  const shadow = n.shadow
+  const setShadow = (on: boolean) => {
+    ctx.shadowColor = on && shadow ? shadow.color : 'transparent'
+    ctx.shadowBlur = on && shadow ? (shadow.blur ?? 0) : 0
+    ctx.shadowOffsetX = on && shadow ? (shadow.x ?? 0) : 0
+    ctx.shadowOffsetY = on && shadow ? (shadow.y ?? 0) : 0
+  }
+  const strokePass = () => {
+    if (!stroke) return
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = stroke.width
+    ctx.strokeStyle = stroke.color
+    lines.forEach((l, i) => ctx.strokeText(l.text, x, top + i * lineH))
+  }
+  const fillPass = () => {
+    lines.forEach((l, i) => {
+      ctx.fillStyle = l.color
+      ctx.fillText(l.text, x, top + i * lineH)
+    })
+  }
+
+  if (stroke && behind) {
+    // 縁取りを先に（文字の後ろに）描く。影は縁取りの外形から落とす（CSS の drop-shadow と同じ見た目）
+    setShadow(true)
+    strokePass()
+    setShadow(false)
+    fillPass()
+  } else if (stroke) {
+    setShadow(true)
+    fillPass()
+    setShadow(false)
+    strokePass()
+  } else {
+    setShadow(true)
+    fillPass()
+  }
+  ctx.restore()
+}
+
+/**
+ * コマ `frame`（0 始まり）を `ctx` に描く。先に下地で全面を塗る。
+ * 画像・フォントは `assets`（`loadAssets` が用意する）から取る。
+ */
+export function drawFrame<P>(
+  ctx: Canvas2D,
+  comp: Composition<P>,
+  props: P,
+  frame: number,
+  assets: AssetStore,
+): void {
+  const { width, height } = compositionMeta(comp, props)
+  const env: Env = { width, height, assets }
+  const bg = comp.background ?? '#000000'
+  ctx.save()
+  ctx.globalAlpha = 1
+  ctx.shadowColor = 'transparent'
+  ctx.fillStyle = paintOf(ctx, bg, { x: 0, y: 0, w: width, h: height })
+  ctx.fillRect(0, 0, width, height)
+  for (const node of resolveFrame(comp, props, frame)) drawNode(ctx, node, env)
+  ctx.restore()
+}

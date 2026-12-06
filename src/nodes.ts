@@ -1,0 +1,157 @@
+// 描くものの木。関数で作った値（純粋なデータ）で、Canvas・Node のどちらにも依存しない。
+
+export type GradientStop = readonly [offset: number, color: string]
+
+/** 直線のグラデーション。角度は CSS と同じ（0 = 下から上、90 = 左から右、180 = 上から下）。 */
+export type LinearGradient = { readonly type: 'linear'; readonly angle: number; readonly stops: readonly GradientStop[] }
+
+/** 塗り。色（CSS の色の文字列）かグラデーション。 */
+export type Paint = string | LinearGradient
+
+/** どの描くものにも付けられる、見た目の共通の指定。 */
+export type Common = {
+  /** 0〜1。入れ子では掛け合わさる。既定 1。 */
+  opacity?: number
+  /** 原点を中心にした拡大。既定 1。 */
+  scale?: number
+  /** 時計回りの回転（度）。 */
+  rotate?: number
+  /** 拡大・回転の中心。そのものの枠に対する割合 [x, y]。既定は [0.5, 0.5]（文字は置いた位置）。 */
+  origin?: readonly [number, number]
+  /** 追加の平行移動（px）。 */
+  translate?: readonly [number, number]
+}
+
+export type GroupNode = { readonly type: 'group'; readonly children: readonly Node[] } & Common
+
+export type RectNode = {
+  readonly type: 'rect'
+  /** 既定は左上 (0,0)・大きさは画面いっぱい。 */
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  readonly fill: Paint
+  /** 角の丸み（px）。 */
+  readonly radius?: number
+} & Common
+
+export type ImageFit = 'cover' | 'contain' | 'fill'
+
+export type ImageNode = {
+  readonly type: 'image'
+  readonly src: string
+  /** 枠。既定は画面いっぱい。 */
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  /** 枠への収め方。既定は cover（はみ出る分は枠で切る）。 */
+  readonly fit?: ImageFit
+  /** 読み込みに失敗したとき、代わりの枠に出す文字。 */
+  readonly alt?: string
+} & Common
+
+export type TextLine = string | { readonly text: string; readonly color?: string }
+
+export type TextStroke = {
+  readonly width: number
+  readonly color: string
+  /** true（既定）なら縁取りを文字の後ろに描く（CSS の `paint-order: stroke fill` と同じ）。 */
+  readonly behind?: boolean
+}
+
+export type TextShadow = { readonly x?: number; readonly y?: number; readonly blur?: number; readonly color: string }
+
+export type TextNode = {
+  readonly type: 'text'
+  /** 文字列、または行ごとの配列（行ごとに色を変えられる）。文字列の中の改行も行を分ける。 */
+  readonly lines: readonly TextLine[]
+  /** 置く位置（ブロックの中心。align が left / right なら、その端）。既定は画面の中心。 */
+  readonly x?: number
+  readonly y?: number
+  /** CSS の font-family。ライブラリの `fonts` で登録した名前。 */
+  readonly font: string
+  /** 文字の大きさ（px）。 */
+  readonly size: number
+  /** 既定 400。 */
+  readonly weight?: number
+  /** 行の高さ（size に対する倍率）。既定 1.05。 */
+  readonly lineHeight?: number
+  /** 既定は白。行ごとの色が優先。 */
+  readonly color?: string
+  readonly align?: 'left' | 'center' | 'right'
+  readonly stroke?: TextStroke
+  readonly shadow?: TextShadow
+  /** この幅（px）を超える行があれば、全体を縮めて収める（`shrinkToFit` が true のとき）。 */
+  readonly maxWidth?: number
+  readonly shrinkToFit?: boolean
+} & Common
+
+/** 時間の区間。`from`（親の時間で数える）から `duration` コマのあいだだけ中身を描き、中では 0 から数える。 */
+export type SeqNode = {
+  readonly type: 'seq'
+  readonly from: number
+  readonly duration: number
+  /** 区間の中のコマ（0 始まり）を受け取って木を返す関数。固定の木でもよい。 */
+  readonly child: Node | ((frame: number) => Node)
+  /** series の中だけで使う。前の区間の終わりからのずらし（負なら重なる）。 */
+  readonly offset?: number
+}
+
+/** 区間を順に並べる。終わりのコマは `duration`（合計）。 */
+export type SeriesNode = { readonly type: 'series'; readonly items: readonly SeqNode[]; readonly duration: number }
+
+export type Node = GroupNode | RectNode | ImageNode | TextNode | SeqNode | SeriesNode
+
+/** 描く実体（時間の区間を解いたあとに残るもの）。 */
+export type DrawNode = GroupNode | RectNode | ImageNode | TextNode
+
+export function linearGradient(angle: number, stops: readonly GradientStop[]): LinearGradient {
+  return { type: 'linear', angle, stops }
+}
+
+export function group(children: readonly Node[], common: Common = {}): GroupNode {
+  return { type: 'group', children, ...common }
+}
+
+export function rect(props: Omit<RectNode, 'type'>): RectNode {
+  return { type: 'rect', ...props }
+}
+
+export function image(src: string, props: Omit<ImageNode, 'type' | 'src'> = {}): ImageNode {
+  return { type: 'image', src, ...props }
+}
+
+export function text(
+  lines: string | readonly TextLine[],
+  props: Omit<TextNode, 'type' | 'lines'>,
+): TextNode {
+  const list = typeof lines === 'string' ? [lines] : lines
+  return { type: 'text', lines: list, ...props }
+}
+
+export type SeqOptions = { from?: number; offset?: number }
+
+/** 区間。`seq(90, (f) => …)` は 0〜89 コマ目のあいだ描き、中では f が 0 から数える。 */
+export function seq(
+  duration: number,
+  child: Node | ((frame: number) => Node),
+  options: SeqOptions = {},
+): SeqNode {
+  if (!Number.isFinite(duration) || duration < 0) throw new Error(`seq: duration が正しくない (${duration})`)
+  const node: SeqNode = { type: 'seq', from: options.from ?? 0, duration, child }
+  return options.offset === undefined ? node : { ...node, offset: options.offset }
+}
+
+/** 区間を順に並べる。各区間の `from` は並べる位置で置き換わる。 */
+export function series(items: readonly SeqNode[]): SeriesNode {
+  const placed: SeqNode[] = []
+  let cursor = 0
+  for (const item of items) {
+    const from = cursor + (item.offset ?? 0)
+    placed.push({ ...item, from })
+    cursor = from + item.duration
+  }
+  return { type: 'series', items: placed, duration: cursor }
+}

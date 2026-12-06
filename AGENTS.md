@@ -18,12 +18,12 @@ xinema リポジトリの変更作業の標準手順。ユーザーの個別の�
 
 ## 構成
 
-- `src/`（ライブラリ本体。まだ無い）・`tests/`（`node --test` の試験）・`scripts/`（フックと lint）・`docs/`（`decisions/`・`specs/`）。
+- `src/`（ライブラリ本体。TypeScript をそのまま Node が読む）・`tests/`（`node --test` の試験。`tests/helpers/` は共通の道具、`tests/fixtures/` は試験用のフォント）・`scripts/`（フックと lint）・`docs/`（`decisions/`・`specs/`）。
 - Node 22.16 以上・npm。本体は TypeScript で書く予定。環境変数は今は無い。
 
 ## 試験
 
-- コード変更後は worktree の中で `npm test`。1 本ずつ流すときは `node --test tests/<名前>.test.mjs`。
+- コード変更後は worktree の中で `npm test`。1 本ずつ流すときは `node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<名前>.test.ts`。
 - 文書だけの変更は、内容と `git diff --check` の確認でよい。
 - つまずいたら `docs/specs/repository.md`（フック・決定台帳・CI の仕組み）。
 

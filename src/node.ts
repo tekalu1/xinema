@@ -1,0 +1,39 @@
+// Node（Skia: @napi-rs/canvas）で動かすための部分。ブラウザーの側は browser.ts。
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas'
+import type { Composition, FontSpec } from './composition.ts'
+import { compositionMeta } from './composition.ts'
+import type { Platform, ImageSource } from './assets.ts'
+import { loadAssets } from './assets.ts'
+import type { Canvas2D } from './draw.ts'
+import { drawFrame } from './draw.ts'
+
+async function readSource(src: string): Promise<Buffer> {
+  if (/^https?:\/\//i.test(src)) {
+    const res = await fetch(src)
+    if (!res.ok) throw new Error(`${src}: HTTP ${res.status}`)
+    return Buffer.from(await res.arrayBuffer())
+  }
+  return readFile(src.startsWith('file:') ? fileURLToPath(src) : src)
+}
+
+/** Node 用の読み込み。画像・フォントの URL は http(s)・`file:`・ファイルのパスを受ける。 */
+export const nodePlatform: Platform = {
+  async loadImage(src): Promise<ImageSource> {
+    return loadImage(await readSource(src))
+  },
+  async loadFont(font: FontSpec) {
+    const key = GlobalFonts.register(await readSource(font.src), font.family)
+    if (!key) throw new Error(`フォントを登録できなかった: ${font.src}`)
+  },
+}
+
+/** コマ用の canvas を作る（Skia）。`canvas.data()` で生の画素（RGBA）を取り出せる。 */
+export function createFrameCanvas<P>(comp: Composition<P>, props: P) {
+  const { width, height } = compositionMeta(comp, props)
+  const canvas = createCanvas(width, height)
+  return { canvas, ctx: canvas.getContext('2d') as unknown as Canvas2D }
+}
+
+export { loadAssets, drawFrame }

@@ -1,0 +1,235 @@
+import { before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import { composition, fitRect, gradientLine, group, image, linearGradient, rect, shrinkFactor, text } from '../src/index.ts'
+import type { AssetStore, Composition } from '../src/index.ts'
+import { loadAssets, nodePlatform } from '../src/node.ts'
+import { noAssets, scan, shoot } from './helpers/pixels.ts'
+
+const FONT = fileURLToPath(new URL('./fixtures/XinemaTestSans-Black.ttf', import.meta.url))
+const fonts = [{ family: 'Test', src: FONT, weight: 900 }]
+
+const gray = '#808080'
+const isWhite = (r: number, g: number, b: number) => r > 235 && g > 235 && b > 235
+const isRed = (r: number, g: number, b: number) => r > 200 && g < 60 && b < 60
+const isGreen = (r: number, g: number, b: number) => g > 200 && r < 60 && b < 60
+const isDark = (r: number, g: number, b: number) => r < 90 && g < 90 && b < 90
+
+const one = <P>(c: Omit<Parameters<typeof composition<P>>[0], 'duration' | 'fps'>) =>
+  composition<P>({ fps: 30, duration: 1, ...c })
+
+let assets: AssetStore
+before(async () => {
+  const probe = one({ width: 10, height: 10, fonts, render: () => rect({ fill: '#000' }) })
+  const loaded = await loadAssets(probe, {}, nodePlatform)
+  assert.deepEqual(loaded.failures, [])
+  assets = loaded
+})
+
+test('fitRect: cover / contain / fill', () => {
+  const box = { x: 0, y: 0, w: 100, h: 100 }
+  // 横長 200×100 の素材
+  assert.deepEqual(fitRect('cover', 200, 100, box), { x: -50, y: 0, w: 200, h: 100 })
+  assert.deepEqual(fitRect('contain', 200, 100, box), { x: 0, y: 25, w: 100, h: 50 })
+  assert.deepEqual(fitRect('fill', 200, 100, box), box)
+  // 枠が原点でなくても中心に置く
+  assert.deepEqual(fitRect('contain', 100, 200, { x: 10, y: 20, w: 100, h: 100 }), { x: 35, y: 20, w: 50, h: 100 })
+})
+
+test('gradientLine: CSS の角度の向き', () => {
+  const box = { x: 0, y: 0, w: 100, h: 100 }
+  const near = (a: number[], b: number[]) => a.forEach((v, i) => assert.ok(Math.abs(v - (b[i] as number)) < 1e-9, `${a} vs ${b}`))
+  near(gradientLine(90, box), [0, 50, 100, 50]) // 左 → 右
+  near(gradientLine(180, box), [50, 0, 50, 100]) // 上 → 下
+  near(gradientLine(0, box), [50, 100, 50, 0]) // 下 → 上
+})
+
+test('shrinkFactor: 収まるなら 1、はみ出すなら幅に合わせる', () => {
+  assert.equal(shrinkFactor([100, 200], 300), 1)
+  assert.equal(shrinkFactor([100, 600], 300), 0.5)
+  assert.equal(shrinkFactor([], 300), 1)
+})
+
+test('rect: 塗りつぶしと、下地（既定は黒）', () => {
+  const comp = one({ width: 100, height: 100, render: () => rect({ x: 10, y: 10, width: 30, height: 30, fill: '#ff0000' }) })
+  const s = shoot(comp, {}, 0)
+  assert.deepEqual(s.px(20, 20), [255, 0, 0, 255])
+  assert.deepEqual(s.px(5, 5), [0, 0, 0, 255])
+  assert.deepEqual(s.px(60, 60), [0, 0, 0, 255])
+  const bb = scan(s, isRed)
+  assert.deepEqual([bb.x0, bb.y0, bb.width, bb.height], [10, 10, 30, 30])
+})
+
+test('rect: 下地を変えられる', () => {
+  const comp = one({ width: 20, height: 20, background: '#336699', render: () => [] })
+  assert.deepEqual(shoot(comp, {}, 0).px(3, 3), [0x33, 0x66, 0x99, 255])
+})
+
+test('rect: 角の丸み', () => {
+  const comp = one({ width: 100, height: 100, render: () => rect({ fill: '#ffffff', radius: 30 }) })
+  const s = shoot(comp, {}, 0)
+  assert.deepEqual(s.px(50, 50), [255, 255, 255, 255])
+  assert.ok(isDark(...(s.px(1, 1).slice(0, 3) as [number, number, number])), '角は削れて下地が見える')
+  assert.deepEqual(s.px(50, 1).slice(0, 3), [255, 255, 255])
+})
+
+test('rect: グラデーション（左 → 右）', () => {
+  const comp = one({
+    width: 100,
+    height: 10,
+    render: () => rect({ fill: linearGradient(90, [[0, '#000000'], [1, '#ffffff']]) }),
+  })
+  const s = shoot(comp, {}, 0)
+  const r = (x: number) => s.px(x, 5)[0]
+  assert.ok(r(2) < 20)
+  assert.ok(Math.abs(r(50) - 128) < 12)
+  assert.ok(r(97) > 235)
+  for (let x = 1; x < 100; x++) assert.ok(r(x) >= r(x - 1), `単調に明るくなる x=${x}`)
+})
+
+test('opacity: 下地と混ざる（入れ子では掛け合わさる）', () => {
+  const half = one({ width: 10, height: 10, render: () => rect({ fill: '#ffffff', opacity: 0.5 }) })
+  assert.ok(Math.abs(shoot(half, {}, 0).px(5, 5)[0] - 128) <= 2)
+  const nested = one({ width: 10, height: 10, render: () => group([rect({ fill: '#ffffff', opacity: 0.5 })], { opacity: 0.5 }) })
+  assert.ok(Math.abs(shoot(nested, {}, 0).px(5, 5)[0] - 64) <= 2)
+})
+
+test('scale・rotate・translate: 枠の中心を軸に動く', () => {
+  const base = { x: 40, y: 40, width: 20, height: 20, fill: '#ff0000' }
+  const big = shoot(one({ width: 100, height: 100, render: () => rect({ ...base, scale: 2 }) }), {}, 0)
+  const bb = scan(big, isRed)
+  assert.deepEqual([bb.x0, bb.y0, bb.width, bb.height], [30, 30, 40, 40])
+
+  const moved = shoot(one({ width: 100, height: 100, render: () => rect({ ...base, translate: [10, -5] }) }), {}, 0)
+  const mb = scan(moved, isRed)
+  assert.deepEqual([mb.x0, mb.y0], [50, 35])
+
+  // 45 度回すと外接する枠は √2 倍に広がる
+  const rot = shoot(one({ width: 100, height: 100, render: () => rect({ ...base, rotate: 45 }) }), {}, 0)
+  const rb = scan(rot, isRed)
+  assert.ok(Math.abs(rb.width - 28) <= 3 && Math.abs(rb.height - 28) <= 3, `${rb.width}×${rb.height}`)
+  assert.ok(Math.abs((rb.x0 + rb.x1) / 2 - 49.5) <= 1)
+})
+
+test('text: 縁取りは文字の後ろに回る（塗りが縁取りに削られない）', () => {
+  const make = (stroke?: { width: number; color: string }) =>
+    one({
+      width: 400,
+      height: 200,
+      background: gray,
+      fonts,
+      render: () => text('HELLO', { font: 'Test', size: 90, weight: 900, color: '#ffffff', ...(stroke ? { stroke } : {}) }),
+    })
+  const plain = scan(shoot(make(), {}, 0, assets), isWhite)
+  const stroked = shoot(make({ width: 16, color: '#ff0000' }), {}, 0, assets)
+  const white = scan(stroked, isWhite)
+  const red = scan(stroked, isRed)
+  assert.ok(plain.count > 1500, `文字が描かれている ${plain.count}`)
+  assert.ok(Math.abs(white.count - plain.count) / plain.count < 0.03, `塗りの面積は同じ ${white.count} vs ${plain.count}`)
+  assert.ok(red.count > white.count * 0.5, '縁取りが見える')
+  // 縁取りは塗りの外へはみ出す（太さの半分ほど）
+  assert.ok(red.x0 < white.x0 - 5 && red.x1 > white.x1 + 5 && red.y0 < white.y0 - 5 && red.y1 > white.y1 + 5)
+})
+
+test('text: 行ごとの色と、行の並び', () => {
+  const comp = one({
+    width: 400,
+    height: 300,
+    background: gray,
+    fonts,
+    render: () => text([{ text: 'AAA', color: '#ff0000' }, { text: 'BBB', color: '#00ff00' }], { font: 'Test', size: 80, weight: 900 }),
+  })
+  const s = shoot(comp, {}, 0, assets)
+  const red = scan(s, isRed)
+  const green = scan(s, isGreen)
+  assert.ok(red.count > 500 && green.count > 500)
+  assert.ok(red.cy < green.cy, '1 行目が上')
+  assert.ok(red.y1 < green.y0 + 4, '行が重ならない')
+  // ブロック全体が置いた位置（中心）に収まる
+  assert.ok(Math.abs((red.y0 + green.y1) / 2 - 150) < 20)
+})
+
+test('text: 文字列の中の改行も行を分ける', () => {
+  const comp = one({ width: 400, height: 300, background: gray, fonts, render: () => text('AA\nBB', { font: 'Test', size: 80, weight: 900, color: '#ffffff' }) })
+  const s = shoot(comp, {}, 0, assets)
+  const w = scan(s, isWhite)
+  assert.ok(w.height > 100, `2 行ぶんの高さ ${w.height}`)
+})
+
+test('text: align と位置', () => {
+  const at = (align: 'left' | 'center' | 'right') =>
+    scan(
+      shoot(
+        one({ width: 400, height: 100, background: gray, fonts, render: () => text('HI', { font: 'Test', size: 60, weight: 900, color: '#ffffff', x: 200, y: 50, align }) }),
+        {},
+        0,
+        assets,
+      ),
+      isWhite,
+    )
+  const l = at('left')
+  const c = at('center')
+  const r = at('right')
+  assert.ok(l.x0 >= 195 && l.x0 < 215, `left ${l.x0}`)
+  assert.ok(Math.abs((c.x0 + c.x1) / 2 - 200) < 8, `center ${(c.x0 + c.x1) / 2}`)
+  assert.ok(r.x1 <= 205 && r.x1 > 185, `right ${r.x1}`)
+})
+
+test('text: shrinkToFit は maxWidth に収める。指定が無ければ縮めない', () => {
+  const make = (shrink: boolean) =>
+    one({
+      width: 800,
+      height: 200,
+      background: gray,
+      fonts,
+      render: () => text('HELLOHELLOHELLO', { font: 'Test', size: 100, weight: 900, color: '#ffffff', maxWidth: 300, shrinkToFit: shrink }),
+    })
+  const shrunk = scan(shoot(make(true), {}, 0, assets), isWhite)
+  const free = scan(shoot(make(false), {}, 0, assets), isWhite)
+  assert.ok(shrunk.width <= 306, `収まる ${shrunk.width}`)
+  assert.ok(shrunk.width > 250, `縮めすぎない ${shrunk.width}`)
+  assert.ok(free.width > 600, `縮めない ${free.width}`)
+})
+
+test('text: 影は縁取りの外形から落ちる', () => {
+  const comp = one({
+    width: 400,
+    height: 300,
+    background: '#ffffff',
+    fonts,
+    render: () =>
+      text('H', { font: 'Test', size: 100, weight: 900, color: '#ff0000', y: 120, shadow: { y: 40, blur: 0, color: '#000000' } }),
+  })
+  const s = shoot(comp, {}, 0, assets)
+  const red = scan(s, isRed)
+  const dark = scan(s, isDark)
+  assert.ok(dark.count > 300, '影が出る')
+  assert.ok(dark.y1 > red.y1 + 25, `影は下へずれる ${dark.y1} vs ${red.y1}`)
+})
+
+test('text: 拡大は置いた位置を中心にする', () => {
+  const at = (scale: number) =>
+    scan(
+      shoot(
+        one({ width: 400, height: 200, background: gray, fonts, render: () => text('H', { font: 'Test', size: 60, weight: 900, color: '#ffffff', scale }) }),
+        {},
+        0,
+        assets,
+      ),
+      isWhite,
+    )
+  const a = at(1)
+  const b = at(2)
+  assert.ok(Math.abs(b.height / a.height - 2) < 0.1)
+  assert.ok(Math.abs((a.x0 + a.x1) / 2 - (b.x0 + b.x1) / 2) <= 2)
+  assert.ok(Math.abs((a.y0 + a.y1) / 2 - (b.y0 + b.y1) / 2) <= 2)
+})
+
+test('image: 画像がないとき、代わりの枠（グラデーション）を出す', () => {
+  const comp: Composition<object> = one({ width: 100, height: 100, render: () => image('no-such.png', { alt: '' }) })
+  const s = shoot(comp, {}, 0, noAssets)
+  const [r, g, b] = s.px(50, 50)
+  assert.ok(r > 10 && b > 30, `代わりの枠の色 ${r},${g},${b}`)
+  // 角は上が明るく下が暗いグラデーション
+  assert.ok(s.px(5, 5)[2] > s.px(95, 95)[2])
+})

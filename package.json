@@ -8,11 +8,15 @@
   "scripts": {
     "prepare": "node scripts/enable-git-hooks.cjs",
     "lint:decisions": "node scripts/lint-decisions.mjs",
-    "pretest": "npm run lint:decisions",
-    "test": "node --test"
+    "typecheck": "tsc -p .",
+    "pretest": "npm run lint:decisions && npm run typecheck",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"tests/*.test.ts\""
   },
   "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@types/node": "22.20.7",
     "ajv": "8.20.0",
+    "typescript": "7.0.2",
     "yaml": "2.9.1"
   },
   "engines": {
