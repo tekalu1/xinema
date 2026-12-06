@@ -37,3 +37,5 @@ export function createFrameCanvas<P>(comp: Composition<P>, props: P) {
 }
 
 export { loadAssets, drawFrame }
+export { renderVideo, joinChunks } from './export.ts'
+export type { RenderVideoOptions, Encoder } from './export.ts'
