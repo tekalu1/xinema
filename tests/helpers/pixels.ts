@@ -129,3 +129,18 @@ export function ssim(a: Shot, b: Shot): number {
   }
   return total / n
 }
+
+/** 試験の背景に使う決まった絵（540×960 の縦長の PNG）。 */
+export function bgPng(): Buffer {
+  const c = createCanvas(540, 960)
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, 0, 540, 960)
+  g.addColorStop(0, '#1f6feb')
+  g.addColorStop(0.5, '#d946ef')
+  g.addColorStop(1, '#f59e0b')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, 540, 960)
+  ctx.fillStyle = 'rgba(255,255,255,0.35)'
+  for (let i = 0; i < 6; i++) ctx.fillRect(40 + i * 80, 100 + i * 120, 120, 120)
+  return c.toBuffer('image/png')
+}

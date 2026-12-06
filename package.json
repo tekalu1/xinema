@@ -5,6 +5,12 @@
   "license": "MIT",
   "description": "コードで場面を組み、ブラウザーのプレビューと Node（Skia）の書き出しで同じ見た目の動画を作るライブラリ",
   "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./browser": "./src/browser.ts",
+    "./node": "./src/node.ts",
+    "./react": "./src/react.tsx"
+  },
   "scripts": {
     "prepare": "node scripts/enable-git-hooks.cjs",
     "lint:decisions": "node scripts/lint-decisions.mjs",
@@ -15,11 +21,24 @@
   "devDependencies": {
     "@napi-rs/canvas": "1.2.1",
     "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "ajv": "8.20.0",
+    "esbuild": "0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "7.0.2",
     "yaml": "2.9.1"
   },
   "engines": {
     "node": ">=22.16.0"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
   }
 }
