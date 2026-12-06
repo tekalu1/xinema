@@ -63,6 +63,9 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     throw new Error(`renderVideo: range は 0 <= from < to <= ${durationInFrames} の整数 (${JSON.stringify(opts.range)})`)
   }
   if (opts.signal?.aborted) throw new RenderAbortError()
+  if (opts.range && opts.audio) {
+    throw new Error('renderVideo: range と audio は一緒に渡せない（音は範囲をつないだ後に付ける）')
+  }
 
   const kind = await pickEncoder(opts.encoder ?? 'auto')
   const total = to - from
@@ -85,7 +88,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     '-i',
     '-',
   ]
-  if (opts.audio) args.push('-i', opts.audio, '-c:a', 'aac', '-shortest')
+  if (opts.audio) args.push('-i', opts.audio, '-af', 'apad', '-c:a', 'aac', '-shortest')
   args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
 
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
@@ -99,14 +102,19 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
   let stdinError: unknown
   ff.stdin!.on('error', (e) => (stdinError = e))
 
-  const onAbort = () => ff.kill('SIGKILL')
-  opts.signal?.addEventListener('abort', onAbort, { once: true })
-  // 中断したとき ffmpeg が生き残らないよう、終了を待つ（kill 後に close が来る）
+  // 中断したとき ffmpeg が生き残らないよう殺し、待っている側には AbortError で返す
+  let rejectAborted: () => void = () => {}
   const aborted = new Promise<never>((_, reject) => {
-    ffmpegDone.catch(() => {})
-    if (opts.signal?.aborted) reject(new RenderAbortError())
-    opts.signal?.addEventListener('abort', () => reject(new RenderAbortError()), { once: true })
+    rejectAborted = () => reject(new RenderAbortError())
+    if (opts.signal?.aborted) rejectAborted()
   })
+  // Promise.race に入る前に投げる道（loadAssets ・最初のコマの前の中断）でも unhandled rejection にしない
+  aborted.catch(() => {})
+  const onAbort = () => {
+    ff.kill('SIGKILL')
+    rejectAborted()
+  }
+  opts.signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
     const assets = await loadAssets(comp, props, nodePlatform)

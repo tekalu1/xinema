@@ -92,6 +92,46 @@ t('途中で止めると out は作られず、前からある out は壊れな�
   }
 })
 
+t('始めた直後に止める（素材を読む前）: AbortError で返り、out も一時ファイルも残らない', async () => {
+  const dir = tmpdirPath()
+  try {
+    const out = join(dir, 'early.mp4')
+    const ac = new AbortController()
+    const p = renderVideo(smallComp(), {}, { out, encoder: 'x264', signal: ac.signal })
+    ac.abort()
+    await assert.rejects(p, (e: Error) => e.name === 'AbortError')
+    assert.equal(existsSync(out), false)
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-')).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('range と audio は一緒に渡せない', async () => {
+  const dir = tmpdirPath()
+  try {
+    await assert.rejects(renderVideo(smallComp(), {}, { out: join(dir, 'x.mp4'), encoder: 'x264', range: [0, 10], audio: 'a.wav' }), /range と audio/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('音が映像より短くても、映像は最後まで残る', async () => {
+  const dir = tmpdirPath()
+  try {
+    const wav = join(dir, 'short.wav')
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.5', wav])
+    const out = join(dir, 'av-short.mp4')
+    await renderVideo(smallComp(), {}, { out, encoder: 'x264', audio: wav })
+    const info = videoInfo(out)
+    assert.equal(info.frames, DUR)
+    assert.ok(Math.abs(info.duration - DUR / FPS) < 0.1, `duration ${info.duration}`)
+    assert.equal(info.streams.filter((s) => s.codec_type === 'audio').length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 t('range を分けて joinChunks すると、一括と同じコマ数・長さ', async () => {
   const dir = tmpdirPath()
   try {
