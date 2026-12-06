@@ -1,0 +1,77 @@
+// 音の置き方。音は描画の木と同じ時間の区間（seq・series）の中に `sound` で置き、
+// `audioTracks` が全体を見て「いつ・どれだけ・どの音量で鳴らすか」の平らな一覧にする。
+// ブラウザー（./browser-audio.ts）と Node（./export-audio.ts）が、同じ一覧を鳴らす・混ぜる。
+import type { Composition } from './composition.ts'
+import { compositionMeta, renderTree } from './composition.ts'
+import type { Node, SoundNode } from './nodes.ts'
+
+export type AudioTrack = {
+  readonly src: string
+  /** 鳴り始める、場面全体のコマ（0 始まり）。 */
+  readonly start: number
+  /** 鳴ってよいコマ数（置いた区間・場面の終わりで切った長さ）。元の音が短ければ、そこで終わる（`loop` なら繰り返す）。 */
+  readonly duration: number
+  /** 元の音の使う範囲（秒）。`end` が無ければ最後まで。 */
+  readonly trim: { readonly start: number; readonly end?: number }
+  readonly loop: boolean
+  /** 「鳴り始めから数えたコマ」→ 倍率（0 以上）。コマの間は直線でつなぐ。 */
+  readonly volume: (frame: number) => number
+}
+
+function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
+  const v = node.volume ?? 1
+  const volume = typeof v === 'function' ? v : () => v
+  const [ts, te] = node.trim ?? [0]
+  const trim = te === undefined || !Number.isFinite(te) ? { start: ts } : { start: ts, end: te }
+  return { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, volume }
+}
+
+/**
+ * 場面の木から、鳴らす音の一覧を作る（開始の早い順）。
+ * - `seq` の中の `sound` は、区間の始まり（`from` も含めて）に合わせて開始がずれ、区間の終わり（入れ子なら一番内側）で切れる。区間の外では鳴らない。
+ * - 区間が関数（`seq(n, (f) => …)`）のときは、`f = 0` で作った木の中の音を使う（音は時間で変わらない前提）。
+ * - 場面の長さの外に出る部分は切る。
+ */
+export function audioTracks<P>(comp: Composition<P>, props: P): AudioTrack[] {
+  const { durationInFrames } = compositionMeta(comp, props)
+  const out: AudioTrack[] = []
+  const walk = (node: Node, offset: number, end: number): void => {
+    switch (node.type) {
+      case 'seq': {
+        const s = offset + node.from
+        const e = Math.min(end, s + node.duration)
+        if (e <= s) return
+        walk(typeof node.child === 'function' ? node.child(0) : node.child, s, e)
+        return
+      }
+      case 'series':
+        for (const item of node.items) walk(item, offset, end)
+        return
+      case 'group':
+        for (const c of node.children) walk(c, offset, end)
+        return
+      case 'sound': {
+        const s = offset + (node.from ?? 0)
+        if (end > s) out.push(trackOf(node, s, end))
+        return
+      }
+      default:
+        return
+    }
+  }
+  for (const n of renderTree(comp, props)) walk(n, 0, durationInFrames)
+  return out.sort((a, b) => a.start - b.start)
+}
+
+/**
+ * 音量の値を、鳴り始めから `count + 1` コマ分（0〜count）並べる。0 未満・数でない値は 0 にする。
+ * 書き出しもブラウザーもこの値を使い、コマの間は直線でつなぐ。
+ */
+export function volumeSamples(track: AudioTrack, count: number): Float32Array {
+  const out = new Float32Array(count + 1)
+  for (let k = 0; k <= count; k++) {
+    const g = track.volume(k)
+    out[k] = Number.isFinite(g) && g > 0 ? g : 0
+  }
+  return out
+}

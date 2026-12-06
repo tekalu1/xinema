@@ -5,7 +5,9 @@ export { interpolate } from './interpolate.ts'
 export type { Extrapolate, InterpolateOptions } from './interpolate.ts'
 export { spring, springDuration, springPosition } from './spring.ts'
 export type { SpringConfig, SpringOptions } from './spring.ts'
-export { group, image, linearGradient, rect, seq, series, text } from './nodes.ts'
+export { group, image, linearGradient, rect, seq, series, sound, text } from './nodes.ts'
+export { audioTracks, volumeSamples } from './audio.ts'
+export type { AudioTrack } from './audio.ts'
 export type {
   Common,
   DrawNode,
@@ -17,6 +19,7 @@ export type {
   RectNode,
   SeqNode,
   SeriesNode,
+  SoundNode,
   TextLine,
   TextNode,
   TextShadow,

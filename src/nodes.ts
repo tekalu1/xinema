@@ -102,7 +102,24 @@ export type SeqNode = {
 /** 区間を順に並べる。終わりのコマは `duration`（合計）。 */
 export type SeriesNode = { readonly type: 'series'; readonly items: readonly SeqNode[]; readonly duration: number }
 
-export type Node = GroupNode | RectNode | ImageNode | TextNode | SeqNode | SeriesNode
+/**
+ * 音。描画には何も描かない（`resolveFrame`・`drawFrame` は無視する）。鳴らし方は `audioTracks`（./audio.ts）が決める。
+ * 置いた区間（`seq`）の始まりから `from` コマ遅れて鳴り、区間が終わると止まる。
+ */
+export type SoundNode = {
+  readonly type: 'sound'
+  readonly src: string
+  /** 置いた区間の中のコマ（0 始まり）で、鳴り始める位置。既定 0。 */
+  readonly from?: number
+  /** 0 以上の倍率、または「鳴り始めから数えたコマ」→ 倍率の関数。コマの間は直線でつなぐ。既定 1。 */
+  readonly volume?: number | ((frame: number) => number)
+  /** 元の音のうち使う範囲 [開始秒, 終了秒]。終了を省く・Infinity なら最後まで。 */
+  readonly trim?: readonly [startSeconds: number, endSeconds?: number]
+  /** true なら、使う範囲を区間の終わりまで繰り返す。 */
+  readonly loop?: boolean
+}
+
+export type Node = GroupNode | RectNode | ImageNode | TextNode | SeqNode | SeriesNode | SoundNode
 
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
 export type DrawNode = GroupNode | RectNode | ImageNode | TextNode
@@ -131,7 +148,17 @@ export function text(
   return { type: 'text', lines: list, ...props }
 }
 
-export type SeqOptions = { from?: number; offset?: number }
+/** 音を置く。`seq` の中なら区間の始まりに合わせて鳴り、区間の外では鳴らない。 */
+export function sound(src: string, props: Omit<SoundNode, 'type' | 'src'> = {}): SoundNode {
+  if (props.from !== undefined && !Number.isFinite(props.from)) throw new Error(`sound: from が正しくない (${props.from})`)
+  if (props.trim) {
+    const [s, e] = props.trim
+    if (!(s >= 0) || (e !== undefined && !(e > s))) throw new Error(`sound: trim が正しくない ([${s}, ${e}])`)
+  }
+  return { type: 'sound', src, ...props }
+}
+
+export type SeqOptions ={ from?: number; offset?: number }
 
 /** 区間。`seq(90, (f) => …)` は 0〜89 コマ目のあいだ描き、中では f が 0 から数える。 */
 export function seq(

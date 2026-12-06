@@ -36,6 +36,9 @@ export function createFrameCanvas<P>(comp: Composition<P>, props: P) {
   return { canvas, ctx: canvas.getContext('2d') as unknown as Canvas2D }
 }
 
+export { mixAudio, renderAudio, sampleAt } from './export-audio.ts'
+export type { MixedAudio, MixOptions, RenderAudioOptions } from './export-audio.ts'
+
 export { loadAssets, drawFrame }
 export { renderVideo, joinChunks } from './export.ts'
 export type { RenderVideoOptions, Encoder } from './export.ts'

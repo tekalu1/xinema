@@ -76,6 +76,8 @@ function resolveNode(node: Node, frame: number, out: DrawNode[]): void {
       out.push({ ...node, children })
       return
     }
+    case 'sound':
+      return // 音は描かない（audioTracks が受け持つ）
     default:
       out.push(node)
   }

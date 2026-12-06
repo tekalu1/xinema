@@ -21,5 +21,7 @@ export const browserPlatform: Platform = {
   },
 }
 
+export { createBrowserAudio } from './browser-audio.ts'
+export type { BrowserAudio, BrowserAudioFailure, BrowserAudioOptions } from './browser-audio.ts'
 export { loadAssets } from './assets.ts'
 export { drawFrame } from './draw.ts'
