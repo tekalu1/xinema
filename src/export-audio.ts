@@ -6,6 +6,7 @@ import type { AudioTrack } from './audio.ts'
 import { audioTracks, volumeSamples } from './audio.ts'
 import type { Composition } from './composition.ts'
 import { compositionMeta } from './composition.ts'
+import { probeAudioChannels } from './ffprobe.ts'
 
 export type MixOptions = {
   /** 既定 48000。 */
@@ -69,42 +70,13 @@ function ffmpeg(args: string[], input?: Buffer, signal?: AbortSignal): Promise<B
   })
 }
 
-/** 最初の音声ストリームのチャンネル数（ffprobe）。音声が無い・読めなければ投げる。 */
-function channelCount(src: string, signal?: AbortSignal): Promise<number> {
-  if (signal?.aborted) return Promise.reject(new AudioAbortError())
-  return new Promise((resolve, reject) => {
-    const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'csv=p=0', src], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const out: Buffer[] = []
-    const err: Buffer[] = []
-    const onAbort = () => {
-      child.kill('SIGKILL')
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    child.stdout.on('data', (c: Buffer) => out.push(c))
-    child.stderr.on('data', (c: Buffer) => err.push(c))
-    child.on('error', (e) => {
-      signal?.removeEventListener('abort', onAbort)
-      reject(signal?.aborted ? new AudioAbortError() : new Error(`ffprobe を起動できない: ${e.message}`))
-    })
-    child.on('close', (code) => {
-      signal?.removeEventListener('abort', onAbort)
-      if (signal?.aborted) return reject(new AudioAbortError())
-      const n = Number(Buffer.concat(out).toString('utf8').trim())
-      if (code === 0 && Number.isInteger(n) && n > 0) resolve(n)
-      else reject(new Error(`ffmpeg（ffprobe）が音を読めない: ${src} ${Buffer.concat(err).toString('utf8').trim()}`))
-    })
-  })
-}
-
 /** 1 つの音を、trim の範囲だけ 2 チャンネル・指定のサンプルレートの PCM にする。 */
 async function decode(track: AudioTrack, sampleRate: number, signal?: AbortSignal): Promise<Float32Array> {
   const args: string[] = []
   if (track.trim.start > 0) args.push('-ss', String(track.trim.start))
   if (track.trim.end !== undefined) args.push('-t', String(track.trim.end - track.trim.start))
   // モノラルを `-ac 2` で左右に開くと、既定では -3 dB になる。音量が変わらないよう、モノラルは左右に同じ大きさで入れる。
-  const mono = (await channelCount(track.src, signal)) === 1
+  const mono = (await probeAudioChannels(track.src, signal)) === 1
   args.push('-i', track.src, '-vn')
   if (mono) args.push('-af', 'pan=stereo|c0=c0|c1=c0')
   args.push('-ac', '2', '-ar', String(sampleRate), '-f', 'f32le', 'pipe:1')

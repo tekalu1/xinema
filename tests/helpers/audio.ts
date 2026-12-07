@@ -28,6 +28,19 @@ export function makeSine(path: string, o: { seconds: number; sampleRate: number;
   ])
 }
 
+export const hasMp3Encoder = hasFfmpeg && spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' }).stdout.includes('libmp3lame')
+
+/** MP3 を作る（ID3v2 付き）。本番の BGM（48000 Hz・stereo・192 kbps・ID3 付き）と同じ形にもできる。 */
+export function makeMp3(path: string, o: { seconds: number; sampleRate: number; channels: 1 | 2; kbps: number; frequency?: number }): void {
+  // sine はモノラル。stereo へは `-ac 2` でなく pan で左右に同じ大きさで入れる（`-ac 2` は -3 dB になる）。
+  const sine = `sine=frequency=${o.frequency ?? 440}:sample_rate=${o.sampleRate}:duration=${o.seconds},volume=4`
+  ffmpegSync([
+    '-f', 'lavfi', '-i', o.channels === 2 ? `${sine},pan=stereo|c0=c0|c1=c0` : sine,
+    '-c:a', 'libmp3lame', '-b:a', `${o.kbps}k`,
+    '-id3v2_version', '3', '-metadata', 'title=bgm', '-metadata', 'artist=xinema', path,
+  ])
+}
+
 /** 一定の値（直流）の音。境界が 1 サンプル単位で見える。 */
 export function makeConstant(path: string, o: { seconds: number; sampleRate: number; value: number }): void {
   ffmpegSync(['-f', 'lavfi', '-i', `aevalsrc=${o.value}|${o.value}:sample_rate=${o.sampleRate}:duration=${o.seconds}`, '-c:a', 'pcm_f32le', path])

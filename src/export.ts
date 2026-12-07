@@ -11,6 +11,7 @@ import type { LoadedAssets } from './assets.ts'
 import { loadAssets } from './assets.ts'
 import { audioTracks } from './audio.ts'
 import { renderAudio } from './export-audio.ts'
+import { ffprobeJson, head } from './ffprobe.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
 
 export type Encoder = 'auto' | 'nvenc' | 'x264'
@@ -212,27 +213,13 @@ function runFfmpeg(args: string[]): Promise<void> {
 }
 
 /** 映像ストリームの長さ（秒）を ffprobe で読む。取れなければ format.duration。 */
-function probeVideoDuration(file: string): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    const p = spawn('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=duration:format=duration', '-of', 'json', file], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const out: Buffer[] = []
-    const err: Buffer[] = []
-    p.stdout!.on('data', (d: Buffer) => out.push(d))
-    p.stderr!.on('data', (d: Buffer) => err.push(d))
-    p.on('error', reject)
-    p.on('close', (code) => {
-      if (code !== 0) return reject(new Error(`ffprobe が ${code} で終わった: ${Buffer.concat(err).toString('utf8').trim()}`))
-      const parsed = JSON.parse(Buffer.concat(out).toString('utf8')) as {
-        streams?: { duration?: string }[]
-        format?: { duration?: string }
-      }
-      const d = Number(parsed.streams?.[0]?.duration ?? parsed.format?.duration)
-      if (Number.isFinite(d) && d > 0) resolve(d)
-      else reject(new Error(`joinChunks: 映像の長さを読めない (${file})`))
-    })
-  })
+async function probeVideoDuration(file: string): Promise<number> {
+  const parsed = await ffprobeJson<{ streams?: { duration?: string }[]; format?: { duration?: string } }>(file, [
+    '-select_streams', 'v:0', '-show_entries', 'stream=duration:format=duration',
+  ])
+  const d = Number(parsed.streams?.[0]?.duration ?? parsed.format?.duration)
+  if (Number.isFinite(d) && d > 0) return d
+  throw new Error(`joinChunks: 映像の長さを読めない (${file}) ffprobe の出力: ${head(JSON.stringify(parsed))}`)
 }
 
 /**

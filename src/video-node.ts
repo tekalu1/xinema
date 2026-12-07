@@ -1,12 +1,9 @@
 // Node での動画の読み込み。ffmpeg を 1 本常駐させて rawvideo を前から順に読み、
 // 前へ戻るとき（シーク）だけ ffmpeg を開き直す。出力の大きさは描く先に合わせて ffmpeg 側で縮める。
 import { spawn, type ChildProcess } from 'node:child_process'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { createCanvas, type Canvas, type SKRSContext2D } from '@napi-rs/canvas'
 import type { VideoSource } from './assets.ts'
-
-const execFileAsync = promisify(execFile)
+import { ffprobeJson } from './ffprobe.ts'
 
 /** いま生きている ffmpeg の数（試験で「描き終えたら残らない」を確かめる）。 */
 let activeFfmpeg = 0
@@ -18,15 +15,11 @@ type Probe = { width: number; height: number; fps: number; duration?: number }
 
 /** ffprobe で大きさ・コマの速さ・長さを調べる。 */
 async function probe(src: string): Promise<Probe> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v', 'error',
-    '-select_streams', 'v:0',
-    '-show_entries', 'stream=width,height,avg_frame_rate,duration',
-    '-of', 'json',
-    src,
-  ])
-  const s = (JSON.parse(stdout) as { streams?: { width?: number; height?: number; avg_frame_rate?: string; duration?: string }[] })
-    .streams?.[0]
+  const s = (
+    await ffprobeJson<{ streams?: { width?: number; height?: number; avg_frame_rate?: string; duration?: string }[] }>(src, [
+      '-select_streams', 'v:0', '-show_entries', 'stream=width,height,avg_frame_rate,duration',
+    ])
+  ).streams?.[0]
   if (!s?.width || !s.height) throw new Error(`動画の流れが見つからない: ${src}`)
   const [num, den] = (s.avg_frame_rate ?? '0/1').split('/').map(Number)
   const fps = num && den ? num / den : 0
