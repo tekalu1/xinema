@@ -1,7 +1,7 @@
 // Node（Skia: @napi-rs/canvas）で動かすための部分。ブラウザーの側は browser.ts。
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas'
+import { createCanvas, GlobalFonts, loadImage, Path2D } from '@napi-rs/canvas'
 import type { Composition, FontSpec } from './composition.ts'
 import { compositionMeta } from './composition.ts'
 import type { Platform, ImageSource, VideoSource } from './assets.ts'
@@ -9,6 +9,10 @@ import { loadAssets } from './assets.ts'
 import { loadVideoWithFfmpeg } from './video-node.ts'
 import type { Canvas2D } from './draw.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
+
+// `path` ノードの形は Path2D で解く。ブラウザーには標準であり、Node には無いので Skia のものを同じ名前で使えるようにする。
+const scope = globalThis as { Path2D?: unknown }
+scope.Path2D ??= Path2D
 
 async function readSource(src: string): Promise<Buffer> {
   if (/^https?:\/\//i.test(src)) {

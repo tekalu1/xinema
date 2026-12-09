@@ -12,7 +12,7 @@ A scene is plain TypeScript: a function from props and a frame number to a tree 
 - Browser player (`createPlayer`) and a React `<Preview>` component
 - Node export to MP4 with `renderVideo`, with progress callbacks, cancellation (`AbortSignal`) and range rendering (`joinChunks` concatenates the pieces)
 - H.264 via NVENC when available, x264 otherwise
-- Rects, text, images, gradients, fonts, video and sound nodes; `seq` / `series` for timing; `interpolate`, `spring` and easing helpers
+- Rects, paths (SVG path shapes with fill, stroke and shadow), text, images, gradients, fonts, video and sound nodes; `seq` / `series` for timing; `interpolate`, `spring` and easing helpers
 - Audio mixing into the exported MP4 and Web Audio playback in the browser
 
 ## Requirements

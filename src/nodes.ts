@@ -88,6 +88,29 @@ export type TextNode = {
   readonly shrinkToFit?: boolean
 } & Common
 
+/**
+ * 線で囲んだ形（SVG の path の書き方 `d`）。ベクターの絵・図形を描く。
+ * 形の座標は `viewBox`（幅・高さ）の中で書き、枠（x・y・width・height）いっぱいに写す。`viewBox` が無ければ枠の左上を原点にした px のまま。
+ */
+export type PathNode = {
+  readonly type: 'path'
+  /** SVG の path の書き方（`M 0 0 L 10 0 …`）。 */
+  readonly d: string
+  /** 枠。既定は画面いっぱい。 */
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  /** 形の座標の広さ [幅, 高さ]。あれば枠いっぱいに拡大・縮小して写す。 */
+  readonly viewBox?: readonly [number, number]
+  /** 塗り。省くと塗らない。 */
+  readonly fill?: Paint
+  /** 縁取り（太さは形の座標の単位。角は丸める）。 */
+  readonly stroke?: { readonly width: number; readonly color: string }
+  /** 形の外形から落とす影。 */
+  readonly shadow?: TextShadow
+} & Common
+
 export type VideoFit = 'cover' | 'contain'
 
 export type VideoNode = {
@@ -145,10 +168,10 @@ export type SoundNode = {
   readonly loop?: boolean
 }
 
-export type Node = GroupNode | RectNode | ImageNode | TextNode | VideoNode | SeqNode | SeriesNode | SoundNode
+export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | VideoNode | SeqNode | SeriesNode | SoundNode
 
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
-export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | VideoNode
+export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | VideoNode
 
 export function linearGradient(angle: number, stops: readonly GradientStop[]): LinearGradient {
   return { type: 'linear', angle, stops }
@@ -172,6 +195,11 @@ export function text(
 ): TextNode {
   const list = typeof lines === 'string' ? [lines] : lines
   return { type: 'text', lines: list, ...props }
+}
+
+/** 線で囲んだ形。`d` は SVG の path の書き方。 */
+export function path(d: string, props: Omit<PathNode, 'type' | 'd'> = {}): PathNode {
+  return { type: 'path', d, ...props }
 }
 
 /** 音を置く。`seq` の中なら区間の始まりに合わせて鳴り、区間の外では鳴らない。 */

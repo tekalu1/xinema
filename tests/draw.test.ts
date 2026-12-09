@@ -1,7 +1,7 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { composition, fitRect, gradientLine, group, image, linearGradient, rect, shrinkFactor, text } from '../src/index.ts'
+import { composition, fitRect, gradientLine, group, image, linearGradient, path, rect, shrinkFactor, text } from '../src/index.ts'
 import type { AssetStore, Composition } from '../src/index.ts'
 import { loadAssets, nodePlatform } from '../src/node.ts'
 import { noAssets, scan, shoot } from './helpers/pixels.ts'
@@ -232,4 +232,28 @@ test('image: 画像がないとき、代わりの枠（グラデーション）�
   assert.ok(r > 10 && b > 30, `代わりの枠の色 ${r},${g},${b}`)
   // 角は上が明るく下が暗いグラデーション
   assert.ok(s.px(5, 5)[2] > s.px(95, 95)[2])
+})
+
+test('path: viewBox を枠いっぱいに写して塗り、縁取りと影を付けられる', () => {
+  // 0〜100 の正方形の左半分（0,0 から 50,100）を、枠 (20,20) 100×100 に写す。
+  const half = 'M0 0H50V100H0Z'
+  const comp = one({
+    width: 200,
+    height: 200,
+    render: () => path(half, { x: 20, y: 20, width: 100, height: 100, viewBox: [100, 100], fill: '#ff0000' }),
+  })
+  const s = shoot(comp, {}, 0)
+  const bb = scan(s, isRed)
+  assert.deepEqual([bb.x0, bb.y0, bb.width, bb.height], [20, 20, 50, 100])
+  // viewBox が無ければ枠の左上を原点にした px のまま。縁取りだけでも描ける。
+  const line = one({ width: 100, height: 100, render: () => path('M10 50H90', { stroke: { width: 10, color: '#00ff00' } }) })
+  assert.ok(isGreen(...(shoot(line, {}, 0).px(50, 50).slice(0, 3) as [number, number, number])))
+  // 影は形の外に落ちる。
+  const shadowed = one({
+    width: 100,
+    height: 100,
+    render: () => path('M40 20H60V40H40Z', { fill: '#ffffff', shadow: { y: 20, color: '#ff0000' } }),
+  })
+  const [r, g, b] = shoot(shadowed, {}, 0).px(50, 50)
+  assert.ok(r > 200 && g < 60 && b < 60, `影の色 ${r},${g},${b}`)
 })

@@ -1,7 +1,7 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, ImageNode, LinearGradient, Paint, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import type { DrawNode, ImageNode, LinearGradient, Paint, PathNode, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
 import type { AssetStore } from './assets.ts'
 import { videoTimeAt } from './assets.ts'
 
@@ -19,7 +19,8 @@ export interface Canvas2D {
   closePath(): void
   rect(x: number, y: number, w: number, h: number): void
   clip(): void
-  fill(): void
+  fill(path?: never): void
+  stroke(path?: never): void
   fillRect(x: number, y: number, w: number, h: number): void
   fillText(text: string, x: number, y: number): void
   strokeText(text: string, x: number, y: number): void
@@ -134,7 +135,44 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
       return drawVideoNode(ctx, node, env)
     case 'text':
       return drawText(ctx, node, env)
+    case 'path':
+      return drawPath(ctx, node, env)
   }
+}
+
+/** 形の描き方（SVG の path）を解く。ブラウザーは標準の `Path2D`、Node は `./node.ts` が同じ名前で用意する。 */
+function pathOf(d: string): never {
+  const Ctor = (globalThis as { Path2D?: new (d: string) => unknown }).Path2D
+  if (!Ctor) throw new Error('path: この環境には Path2D が無い（Node では xinema/node を先に読み込む）')
+  return new Ctor(d) as never
+}
+
+function drawPath(ctx: Canvas2D, n: PathNode, env: Env) {
+  const box = boxOf(n, env)
+  ctx.save()
+  applyCommon(ctx, n, box)
+  ctx.translate(box.x, box.y)
+  if (n.viewBox) ctx.scale(box.w / n.viewBox[0], box.h / n.viewBox[1])
+  const shape = pathOf(n.d)
+  const shadow = n.shadow
+  if (n.fill !== undefined) {
+    if (shadow) {
+      ctx.shadowColor = shadow.color
+      ctx.shadowBlur = shadow.blur ?? 0
+      ctx.shadowOffsetX = shadow.x ?? 0
+      ctx.shadowOffsetY = shadow.y ?? 0
+    }
+    ctx.fillStyle = paintOf(ctx, n.fill, { x: 0, y: 0, w: box.w, h: box.h })
+    ctx.fill(shape)
+    ctx.shadowColor = 'transparent'
+  }
+  if (n.stroke) {
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = n.stroke.width
+    ctx.strokeStyle = n.stroke.color
+    ctx.stroke(shape)
+  }
+  ctx.restore()
 }
 
 function drawRect(ctx: Canvas2D, n: RectNode, env: Env) {
