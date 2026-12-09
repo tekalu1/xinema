@@ -13,6 +13,11 @@ export function activeFfmpegProcesses(): number {
 
 type Probe = { width: number; height: number; fps: number; duration?: number }
 
+/** ffmpeg の出力を Node の中に溜める上限。描く先の 2 コマ分か 16 MiB の大きい方。 */
+function bufferLimitBytes(width: number, height: number): number {
+  return Math.max(16 * 1024 * 1024, width * height * 4 * 2)
+}
+
 /** ffprobe で大きさ・コマの速さ・長さを調べる。 */
 async function probe(src: string): Promise<Probe> {
   const s = (
@@ -134,6 +139,7 @@ class FfmpegVideoSource implements VideoSource {
       if (!alive()) return
       this.chunks.push(c)
       this.pendingBytes += c.length
+      this.gateOutput()
       this.flush()
     })
     child.stdout?.on('end', () => {
@@ -156,6 +162,14 @@ class FfmpegVideoSource implements VideoSource {
       this.ended = true
       this.flush()
     })
+  }
+
+  /** 受け取りが描画より速いときは ffmpeg の stdout を止め、コマを消費したらまた開ける。 */
+  private gateOutput(): void {
+    const stdout = this.child?.stdout
+    if (!stdout) return
+    if (this.pendingBytes >= bufferLimitBytes(this.outW, this.outH)) stdout.pause()
+    else stdout.resume()
   }
 
   private flush(): void {
@@ -192,6 +206,7 @@ class FfmpegVideoSource implements VideoSource {
       at += take
       rest -= take
     }
+    this.gateOutput()
     if (!this.canvas || this.canvas.width !== this.outW || this.canvas.height !== this.outH) {
       this.canvas = createCanvas(this.outW, this.outH)
       this.ctx = this.canvas.getContext('2d')

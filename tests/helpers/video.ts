@@ -24,6 +24,19 @@ export async function makeColorVideo(path: string): Promise<void> {
   ])
 }
 
+/**
+ * 描画より速くデコードできる動画（120fps・240×320・2 秒）を作る。
+ * 受け取りを止めたときに、ffmpeg の出力が Node の中へ溜まり続けないことの試験に使う。
+ */
+export async function makeFastVideo(path: string): Promise<void> {
+  await run('ffmpeg', [
+    '-y', '-v', 'error',
+    '-f', 'lavfi', '-i', 'testsrc=size=240x320:rate=120:duration=2',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    path,
+  ])
+}
+
 export const isRed = (r: number, g: number, b: number) => r > 150 && g < 110 && b < 110
 export const isGreen = (r: number, g: number, b: number) => g > 140 && r < 110 && b < 110
 export const isBlue = (r: number, g: number, b: number) => b > 150 && r < 110 && g < 110

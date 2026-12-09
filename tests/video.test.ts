@@ -8,9 +8,9 @@ import { join } from 'node:path'
 import { composition, seq, video } from '../src/index.ts'
 import type { Composition, LoadedAssets, Platform, VideoSource } from '../src/index.ts'
 import { loadAssets, nodePlatform, prepareFrame } from '../src/node.ts'
-import { activeFfmpegProcesses } from '../src/video-node.ts'
+import { activeFfmpegProcesses, loadVideoWithFfmpeg } from '../src/video-node.ts'
 import { scan, shoot } from './helpers/pixels.ts'
-import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo } from './helpers/video.ts'
+import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo, makeFastVideo } from './helpers/video.ts'
 
 const ff = hasFfmpeg()
 const opt = { skip: ff ? false : 'ffmpeg が見つからない', timeout: 60_000 }
@@ -155,6 +155,26 @@ test('dispose で ffmpeg が残らない', opt, async () => {
     await new Promise((r) => setTimeout(r, 50))
   }
   assert.equal(activeFfmpegProcesses(), 0, 'ffmpeg が残っている')
+})
+
+test('描画より速いデコードでも、読んでいないコマを Node の中へ溜め続けない', opt, async () => {
+  const fast = join(dir, 'fast.mp4')
+  await makeFastVideo(fast)
+  const v = await loadVideoWithFfmpeg(fast)
+  try {
+    await v.seek(0, { width: 360, height: 640 })
+    // 描かずに待つ間、ffmpeg は 120fps で先へ進みたがる。止めなければ 2 秒分（約 220 MB）が溜まる。
+    await new Promise((r) => setTimeout(r, 600))
+    const inside = v as unknown as { pendingBytes: number }
+    const frameBytes = 360 * 640 * 4
+    const limit = Math.max(16 * 1024 * 1024, frameBytes * 2) + frameBytes
+    assert.ok(inside.pendingBytes <= limit, `溜まりすぎ: ${inside.pendingBytes} バイト（上限 ${limit}）`)
+    // 止めたあとも、読み始めれば先へ進める。
+    await v.seek(0.5, { width: 360, height: 640 })
+    await v.seek(1, { width: 360, height: 640 })
+  } finally {
+    await v.dispose()
+  }
 })
 
 test('読めない動画は代わりの枠で描ける', opt, async () => {
