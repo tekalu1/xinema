@@ -10,6 +10,12 @@ export type BrowserAudioOptions = {
   load?: (src: string) => Promise<ArrayBuffer>
   /** つなぎ先。既定は `ctx.destination`。 */
   destination?: AudioNode
+  /**
+   * デコード済みの音の置き場（URL → 音）。同じ置き場を渡して `createBrowserAudio` を呼び直すと、
+   * 同じ URL は読み直さずに使い回す（同じ URL は同じ中身とみなす）。呼ぶたびに、今回使わない URL は置き場から外す（増え続けない）。
+   * 同じ `ctx` で使うこと。
+   */
+  cache?: Map<string, Promise<AudioBuffer>>
 }
 
 export type BrowserAudioFailure = { src: string; error: unknown }
@@ -43,15 +49,29 @@ export async function createBrowserAudio<P>(
 
   const failures: BrowserAudioFailure[] = []
   const buffers = new Map<string, AudioBuffer>()
+  const srcs = new Set(tracks.map((t) => t.src))
+  const cache = options.cache
   await Promise.all(
-    [...new Set(tracks.map((t) => t.src))].map(async (src) => {
+    [...srcs].map(async (src) => {
       try {
-        buffers.set(src, await ctx.decodeAudioData(await load(src)))
+        let decoded = cache?.get(src)
+        if (!decoded) {
+          const p = (async () => ctx.decodeAudioData(await load(src)))()
+          decoded = p
+          if (cache) {
+            cache.set(src, p)
+            p.catch(() => {
+              if (cache.get(src) === p) cache.delete(src) // 失敗は覚えない
+            })
+          }
+        }
+        buffers.set(src, await decoded)
       } catch (error) {
         failures.push({ src, error })
       }
     }),
   )
+  if (cache) for (const src of [...cache.keys()]) if (!srcs.has(src)) cache.delete(src)
 
   const volumes = new Map<AudioTrack, Float32Array>()
   const live = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>()

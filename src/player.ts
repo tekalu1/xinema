@@ -91,6 +91,8 @@ export function createPlayer<P>(
   let audio: BrowserAudio | undefined
   let ownedAudioCtx: AudioContext | undefined
   const audioOpt = options.audio
+  // デコード済みの音も使い回す（`setProps` のたびに fetch とデコードをやり直さない。使われなくなった音は外す）
+  const audioCache = new Map<string, Promise<AudioBuffer>>()
   let fps = comp.fps
   let duration = compositionMeta(comp, props).durationInFrames
   let frame = 0
@@ -219,7 +221,7 @@ export function createPlayer<P>(
     if (!audioOpt) return undefined
     if (typeof audioOpt === 'function') return audioOpt(comp, p)
     const audioCtx = audioOpt === true ? (ownedAudioCtx ??= new AudioContext()) : audioOpt
-    return createBrowserAudio(audioCtx, comp, p)
+    return createBrowserAudio(audioCtx, comp, p, { cache: audioCache })
   }
 
   const load = async (p: P): Promise<{ assets: LoadedAssets; audio: BrowserAudio | undefined }> => {
@@ -370,6 +372,7 @@ export function createPlayer<P>(
       stopClock()
       audio?.stop()
       audio = undefined
+      audioCache.clear()
       if (ownedAudioCtx) {
         void ownedAudioCtx.close().catch(() => {})
         ownedAudioCtx = undefined
