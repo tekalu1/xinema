@@ -28,7 +28,7 @@ const solidPng = (color: string): Buffer => {
 // ページの中の道具。小さい場面（64×36・30fps）で、左半分を props.color で塗る。
 const PRELUDE = `
 import { composition, rect, image, video } from '/src/index.ts'
-import { createPlayer } from '/src/browser.ts'
+import { createPlayer, browserPlatform } from '/src/browser.ts'
 export const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 export const busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms); }
 export const post = (o) => fetch('/result', { method: 'POST', body: JSON.stringify(o) })
@@ -40,12 +40,12 @@ export const small = (duration) => composition({
 export const newCanvas = (comp) => { const c = document.createElement('canvas'); c.width = comp.width; c.height = comp.height; return c }
 export const pixel = (canvas, x, y) => Array.from(canvas.getContext('2d').getImageData(x, y, 1, 1).data)
 export const until = async (fn, ms) => { const t = performance.now(); while (performance.now() - t < ms) { if (fn()) return true; await wait(20) } return false }
-export { composition, rect, image, video, createPlayer }
+export { composition, rect, image, video, createPlayer, browserPlatform }
 `
 
 const PLAYER_PAGE = `<!doctype html><meta charset="utf-8"><title>xinema player</title>
 <script type="module">
-import { wait, post, small, newCanvas, pixel, until, composition, image, video, createPlayer } from '/prelude.js'
+import { wait, post, small, newCanvas, pixel, until, composition, rect, image, video, createPlayer, browserPlatform } from '/prelude.js'
 import { makeScene, sampleProps } from '/tests/helpers/scene.ts'
 const result = {}
 try {
@@ -139,6 +139,26 @@ try {
     await pl2.setProps({ src: '/blue.png' })
     result.setPropsImage = { a, b: pixel(c2, 8, 8), failures: pl2.failures.length }
     pl2.destroy()
+
+    // 素材が同じ props の替わりでは読み直さない。変わった素材だけ読む。render は 1 回の読み込みで 1 回
+    const loads = []
+    const counting = { ...browserPlatform, loadImage: (src) => { loads.push(src); return browserPlatform.loadImage(src) } }
+    let renders = 0
+    const cComp = composition({
+      width: 16, height: 16, fps: 30, duration: 90, background: '#000000',
+      render: (p) => { renders++; return [image(p.src, { fit: 'fill' }), rect({ x: 0, y: 0, width: p.w, height: 4, fill: '#ffffff' })] },
+    })
+    const c3 = newCanvas(cComp); const pl3 = createPlayer(c3, cComp, { src: '/red.png', w: 4 }, { platform: counting })
+    await pl3.ready
+    const rendersAfterReady = renders
+    await pl3.setProps({ src: '/red.png', w: 8 })
+    await pl3.setProps({ src: '/red.png', w: 12 })
+    const afterSame = [...loads]
+    await pl3.setProps({ src: '/blue.png', w: 12 })
+    const afterChange = [...loads]
+    await pl3.setProps({ src: '/red.png', w: 12 }) // 前に使っていた素材へ戻すと、もう捨てているので読み直す
+    result.setPropsCache = { afterSame, afterChange, afterBack: [...loads], failures: pl3.failures.length, rendersAfterReady, rendersTotal: renders, px: pixel(c3, 8, 12) }
+    pl3.destroy()
   }
   // 素材の読み込み中に play() しても、読み終わってから進み、止めたあと動かない
   {
@@ -250,6 +270,7 @@ type PlayerResult = {
   missing: { failures: string[]; frame: number; px: number[] }
   setProps: { seen: number[][]; frame: number; duration: number; white: number[] }
   setPropsImage: { a: number[]; b: number[]; failures: number }
+  setPropsCache: { afterSame: string[]; afterChange: string[]; afterBack: string[]; failures: number; rendersAfterReady: number; rendersTotal: number; px: number[] }
   early: { early: { playing: boolean; drawn: number }; advanced: boolean; afterDestroy: number }
   videoSeek?: { failures: number; frames: Record<string, number[]>; videosBefore: number; videosAfter: number }
   audio: {
@@ -380,6 +401,19 @@ test('setProps: 描き直す・続けて呼ぶと最後が残る・新しい素�
   assert.deepEqual(si.a.slice(0, 3), [255, 0, 0])
   assert.deepEqual(si.b.slice(0, 3), [0, 0, 255])
   assert.equal(si.failures, 0)
+})
+
+test('setProps: 素材が同じなら読み直さず、変わった素材だけ読む（読み込みごとに render は 1 回）', { skip, timeout }, async () => {
+  const { setPropsCache: c, error } = await getResult()
+  assert.equal(error, undefined, error)
+  assert.deepEqual(c.afterSame, ['/red.png'])
+  assert.deepEqual(c.afterChange, ['/red.png', '/blue.png'])
+  assert.deepEqual(c.afterBack, ['/red.png', '/blue.png', '/red.png'])
+  assert.equal(c.failures, 0)
+  assert.deepEqual(c.px.slice(0, 3), [255, 0, 0])
+  // 読み込み（最初・w 2 回・src 2 回の計 5 回）ごとに render は 1 回ずつ、あとは 1 コマの描画で呼ぶ分だけ
+  assert.ok(c.rendersAfterReady <= 3, `最初の読み込みで render を ${c.rendersAfterReady} 回呼んだ（全コマ分 90 回の呼び直しが残っている）`)
+  assert.ok(c.rendersTotal <= 40, `render を ${c.rendersTotal} 回呼んだ`)
 })
 
 test('素材の読み込み中の play() は、読み終わってから進み、destroy 後は描かない', { skip, timeout }, async () => {

@@ -53,8 +53,13 @@ export function renderTree<P>(comp: Composition<P>, props: P): readonly Node[] {
  * `seq` は範囲の外なら消え、中では 0 から数える。`group` は子の解き方を引き継ぐ。
  */
 export function resolveFrame<P>(comp: Composition<P>, props: P, frame: number): DrawNode[] {
+  return resolveNodes(renderTree(comp, props), frame)
+}
+
+/** 作った木（`renderTree` の結果）から、コマ `frame` に見えるものを取り出す。何コマも解くとき、木を 1 回だけ作れば済む。 */
+export function resolveNodes(nodes: readonly Node[], frame: number): DrawNode[] {
   const out: DrawNode[] = []
-  for (const n of renderTree(comp, props)) resolveNode(n, frame, out)
+  for (const n of nodes) resolveNode(n, frame, out)
   return out
 }
 

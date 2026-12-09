@@ -2,8 +2,9 @@
 // 時計は performance.now()。描く時間に引きずられず、遅れたらコマ番号を飛ばす。
 import type { Composition } from './composition.ts'
 import { compositionMeta, secondsToFrames } from './composition.ts'
-import type { AssetFailure, ImageSource, LoadedAssets, Platform } from './assets.ts'
+import type { AssetFailure, LoadedAssets, Platform } from './assets.ts'
 import { loadAssets } from './assets.ts'
+import { createAssetCache } from './asset-cache.ts'
 import { createBrowserAudio } from './browser-audio.ts'
 import type { BrowserAudio } from './browser-audio.ts'
 import { browserPlatform } from './browser-platform.ts'
@@ -74,41 +75,14 @@ export interface Player<P> {
   destroy(): void
 }
 
-/** 同じ素材を `setProps` のたびに読み直さないよう、読めたものを覚える Platform。失敗は覚えない。 */
-function memoPlatform(inner: Platform): Platform {
-  const images = new Map<string, Promise<ImageSource>>()
-  const fonts = new Map<string, Promise<void>>()
-  return {
-    loadImage(src) {
-      let p = images.get(src)
-      if (!p) {
-        p = inner.loadImage(src)
-        images.set(src, p)
-        p.catch(() => images.delete(src))
-      }
-      return p
-    },
-    loadFont(font) {
-      const key = JSON.stringify([font.family, font.src, font.weight ?? 400, font.style ?? 'normal'])
-      let p = fonts.get(key)
-      if (!p) {
-        p = inner.loadFont(font)
-        fonts.set(key, p)
-        p.catch(() => fonts.delete(key))
-      }
-      return p
-    },
-    ...(inner.loadVideo ? { loadVideo: (src: string) => inner.loadVideo!(src) } : {}),
-  }
-}
-
 export function createPlayer<P>(
   canvas: HTMLCanvasElement,
   comp: Composition<P>,
   props: P,
   options: PlayerOptions<P> = {},
 ): Player<P> {
-  const platform = memoPlatform(options.platform ?? browserPlatform)
+  // 同じ素材を `setProps` のたびに読み直さないよう、画像・動画・フォントは入れ物で使い回す（使われなくなった画像・動画は捨てる）
+  const cache = createAssetCache(options.platform ?? browserPlatform)
   const ctx = canvas.getContext('2d') as unknown as Canvas2D | null
   if (!ctx) throw new Error('createPlayer: canvas の 2d コンテキストが取れない')
 
@@ -249,8 +223,20 @@ export function createPlayer<P>(
   }
 
   const load = async (p: P): Promise<{ assets: LoadedAssets; audio: BrowserAudio | undefined }> => {
-    const [a, au] = await Promise.all([loadAssets(comp, p, platform), loadAudio(p)])
-    return { assets: a, audio: au }
+    const scope = cache.scope()
+    try {
+      const [a, au] = await Promise.all([loadAssets(comp, p, scope.platform), loadAudio(p)])
+      // 捨てるときに、この読み込みが使った素材も手放す
+      let disposed: Promise<void> | undefined
+      const assets: LoadedAssets = {
+        ...a,
+        dispose: () => (disposed ??= a.dispose().then(() => scope.release())),
+      }
+      return { assets, audio: au }
+    } catch (e) {
+      await scope.release()
+      throw e
+    }
   }
 
   const ready = load(props).then(async ({ assets: a, audio: au }) => {

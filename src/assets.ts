@@ -1,7 +1,7 @@
 // 素材（画像・フォント・動画）の読み込み。読み込み方は動く場所（ブラウザー・Node）の Platform が受け持つ。
 import type { Composition, FontSpec } from './composition.ts'
-import { collectImageSources, collectVideoSources, compositionMeta, resolveFrame } from './composition.ts'
-import type { VideoNode } from './nodes.ts'
+import { collectImageSources, collectVideoSources, compositionMeta, renderTree, resolveNodes } from './composition.ts'
+import type { Node, VideoNode } from './nodes.ts'
 
 /** 画像の実体。ブラウザーでは HTMLImageElement など、Node では @napi-rs/canvas の Image。 */
 export type ImageSource = { readonly width: number; readonly height: number }
@@ -56,19 +56,138 @@ export type LoadedAssets = AssetStore & {
   dispose(): Promise<void>
 }
 
+/** 走査が 1 回に使ってよい時間（ms）。超えたら一度ホストへ返して、画面の描画や入力を通す。 */
+const SCAN_SLICE_MS = 8
+const yieldToHost = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
 /**
- * 場面が使う画像とフォントと動画を全部読む。全コマの木を作って使う素材を集めるので、
- * 描き始める前に 1 回だけ呼ぶ。失敗しても止まらず、`failures` に残して代わりの表示で描く。
+ * 場面が使う画像と動画の URL を集める。`render` は 1 回だけ呼び、時間の区間（`seq`）は
+ * 「見える範囲のコマ」を持って木をたどる（固定の子は 1 回、関数の子は見えるコマごとに 1 回呼ぶ）。
+ * コマごとに `render` を呼び直して木を作る方法と、集まる URL は同じ。
+ * 長いときは途中で何度かホストへ返す（描画や入力が止まらない）。
  */
-export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Platform): Promise<LoadedAssets> {
+export async function collectAssetSources<P>(
+  comp: Composition<P>,
+  props: P,
+): Promise<{ images: Set<string>; videos: Set<string> }> {
   const { durationInFrames } = compositionMeta(comp, props)
   const images = new Set<string>()
   const videos = new Set<string>()
-  for (let f = 0; f < durationInFrames; f++) {
-    const nodes = resolveFrame(comp, props, f)
-    collectImageSources(nodes, images)
-    collectVideoSources(nodes, videos)
+  if (durationInFrames <= 0) return { images, videos }
+  const roots = renderTree(comp, props)
+
+  let sliceStart = performance.now()
+  let exact = true // 区間の始まりや長さが整数でないときは、見える範囲の計算が合わないので全コマを解く方法に戻す
+  // 1 コマ分の小さな木はふつうの再帰でたどる（ジェネレーターを重ねると遅い）
+  const visit = (node: Node, lo: number, hi: number): void => {
+    switch (node.type) {
+      case 'image':
+        images.add(node.src)
+        return
+      case 'video':
+        videos.add(node.src)
+        return
+      case 'group':
+        for (const c of node.children) visit(c, lo, hi)
+        return
+      case 'series':
+        for (const item of node.items) visit(item, lo, hi)
+        return
+      case 'seq': {
+        if (!Number.isInteger(node.from) || !Number.isInteger(node.duration)) {
+          exact = false
+          return
+        }
+        const start = Math.max(lo, node.from)
+        const end = Math.min(hi, node.from + node.duration)
+        if (start >= end) return
+        const child = node.child
+        if (typeof child !== 'function') {
+          visit(child, start - node.from, end - node.from)
+          return
+        }
+        for (let f = start; f < end; f++) {
+          const local = f - node.from
+          visit(child(local), local, local + 1)
+        }
+        return
+      }
+      default:
+        return // rect・text・path・sound は素材を使わない
+    }
   }
+  // 戻り値の yield は「ここで一度ホストへ返したい」の合図
+  function* walk(node: Node, lo: number, hi: number): Generator<void> {
+    switch (node.type) {
+      case 'image':
+        images.add(node.src)
+        return
+      case 'video':
+        videos.add(node.src)
+        return
+      case 'group':
+        for (const c of node.children) yield* walk(c, lo, hi)
+        return
+      case 'series':
+        for (const item of node.items) yield* walk(item, lo, hi)
+        return
+      case 'seq': {
+        if (!Number.isInteger(node.from) || !Number.isInteger(node.duration)) {
+          exact = false
+          return
+        }
+        const start = Math.max(lo, node.from)
+        const end = Math.min(hi, node.from + node.duration)
+        if (start >= end) return
+        const child = node.child
+        if (typeof child !== 'function') {
+          yield* walk(child, start - node.from, end - node.from)
+          return
+        }
+        for (let f = start; f < end; f++) {
+          if (performance.now() - sliceStart > SCAN_SLICE_MS) yield
+          const local = f - node.from
+          visit(child(local), local, local + 1)
+        }
+        return
+      }
+      default:
+        return // rect・text・path・sound は素材を使わない
+    }
+  }
+
+  for (const root of roots) {
+    const it = walk(root, 0, durationInFrames)
+    for (let r = it.next(); !r.done; r = it.next()) {
+      await yieldToHost()
+      sliceStart = performance.now()
+    }
+    if (!exact) break
+  }
+  if (!exact) {
+    // 小数の区間がある場面は、全コマを解いて集める（木は 1 回だけ作る）
+    images.clear()
+    videos.clear()
+    sliceStart = performance.now()
+    for (let f = 0; f < durationInFrames; f++) {
+      const nodes = resolveNodes(roots, f)
+      collectImageSources(nodes, images)
+      collectVideoSources(nodes, videos)
+      if (performance.now() - sliceStart > SCAN_SLICE_MS) {
+        await yieldToHost()
+        sliceStart = performance.now()
+      }
+    }
+  }
+  return { images, videos }
+}
+
+/**
+ * 場面が使う画像とフォントと動画を全部読む。使う素材は全コマ分を調べて集める（`collectAssetSources`）ので、
+ * 描き始める前に 1 回だけ呼ぶ。失敗しても止まらず、`failures` に残して代わりの表示で描く。
+ */
+export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Platform): Promise<LoadedAssets> {
+  const { images, videos } = await collectAssetSources(comp, props)
 
   const failures: AssetFailure[] = []
   const imageMap = new Map<string, ImageSource>()

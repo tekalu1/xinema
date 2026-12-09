@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createCanvas } from '@napi-rs/canvas'
-import { composition, group, image, seq } from '../src/index.ts'
+import { collectImageSources, collectVideoSources, composition, group, image, resolveFrame, seq, series, video } from '../src/index.ts'
 import type { Platform } from '../src/index.ts'
+import { collectAssetSources } from '../src/assets.ts'
 import { loadAssets, nodePlatform } from '../src/node.ts'
 import { scan, shoot } from './helpers/pixels.ts'
 
@@ -105,4 +106,78 @@ test('画像が読めなくても描ける（代わりの枠が出る）', async
   const s = shoot(comp, {}, 0, store)
   const [r, , b] = s.px(25, 10)
   assert.ok(r > 10 && b > 30)
+})
+
+test('loadAssets: render は 1 回だけ呼ぶ（コマごとに木を作り直さない）', async () => {
+  let renders = 0
+  const platform: Platform = { loadImage: async () => ({ width: 1, height: 1 }), loadFont: async () => {} }
+  const comp = composition({
+    width: 10,
+    height: 10,
+    fps: 30,
+    duration: 600,
+    render: () => {
+      renders++
+      return [seq(600, (f) => image(`f${f % 3}.png`))]
+    },
+  })
+  await loadAssets(comp, {}, platform)
+  assert.equal(renders, 1)
+})
+
+test('collectAssetSources: コマごとに解いて集めた素材と同じ（入れ子の seq・series・group・関数の子・動画・小数の区間）', async () => {
+  const mkComp = (kind: 'int' | 'frac') => {
+    const o = kind === 'frac' ? 0.5 : 0
+    return composition({
+      width: 10,
+      height: 10,
+      fps: 30,
+      duration: 40,
+      render: () => [
+        image('bg.png'),
+        seq(10, video('v0.mp4'), { from: 35 + o }), // 範囲の外にはみ出す
+        seq(5, video('never.mp4'), { from: 50 }), // 場面の外
+        seq(
+          20,
+          (f) => group([image(`a${f < 10 ? 0 : 1}.png`), seq(4, image('inner.png'), { from: 6 + o }), seq(3, (g) => image(`n${g}.png`), { from: 12 })]),
+          { from: 5 },
+        ),
+        series([seq(8, image('s0.png')), seq(8, (f) => video(`sv${f % 2}.mp4`), { offset: 2 }), seq(8, image('s2.png'), { offset: -3 })]),
+      ],
+    })
+  }
+  for (const kind of ['int', 'frac'] as const) {
+    const comp = mkComp(kind)
+    const expectedImages = new Set<string>()
+    const expectedVideos = new Set<string>()
+    for (let f = 0; f < 40; f++) {
+      const nodes = resolveFrame(comp, {}, f)
+      collectImageSources(nodes, expectedImages)
+      collectVideoSources(nodes, expectedVideos)
+    }
+    const got = await collectAssetSources(comp, {})
+    assert.deepEqual([...got.images].sort(), [...expectedImages].sort(), kind)
+    assert.deepEqual([...got.videos].sort(), [...expectedVideos].sort(), kind)
+    assert.ok(!got.videos.has('never.mp4'))
+  }
+})
+
+test('collectAssetSources: 長い走査の途中でホストへ返す（描画や入力が止まらない）', async () => {
+  const busy = (ms: number) => {
+    const t = performance.now()
+    while (performance.now() - t < ms);
+  }
+  const comp = composition({
+    width: 10,
+    height: 10,
+    fps: 30,
+    duration: 12,
+    render: () => seq(12, (f) => (busy(5), image(`p${f}.png`))),
+  })
+  let ticks = 0
+  const timer = setInterval(() => ticks++, 1)
+  const got = await collectAssetSources(comp, {})
+  clearInterval(timer)
+  assert.equal(got.images.size, 12)
+  assert.ok(ticks > 0, '走査のあいだ、ほかの処理に一度も順番が回らなかった')
 })
