@@ -1,15 +1,18 @@
 // ブラウザーの <canvas> に場面を再生する（ブラウザー専用。React を使わない側）。
 // 時計は performance.now()。描く時間に引きずられず、遅れたらコマ番号を飛ばす。
+// 素材は段階的に読む: 最初のコマに要るものから読み、残りは後ろで読み続ける（全部を待たずに描き始める）。
 import type { Composition } from './composition.ts'
 import { compositionMeta, secondsToFrames } from './composition.ts'
-import type { AssetFailure, LoadedAssets, Platform } from './assets.ts'
-import { loadAssets } from './assets.ts'
+import type { AssetFailure, Platform } from './assets.ts'
 import { createAssetCache } from './asset-cache.ts'
+import type { AssetScope } from './asset-cache.ts'
 import { createBrowserAudio } from './browser-audio.ts'
 import type { BrowserAudio } from './browser-audio.ts'
 import { browserPlatform } from './browser-platform.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
 import type { Canvas2D } from './draw.ts'
+import { loadAssetsProgressively } from './progressive.ts'
+import type { AssetProgress, ProgressiveAssets } from './progressive.ts'
 
 /**
  * 再生機での音の鳴らし方。
@@ -27,6 +30,11 @@ export type PlayerAudioOption<P = any> =
   | BaseAudioContext
   | ((comp: Composition<P>, props: P) => BrowserAudio | Promise<BrowserAudio>)
 
+export type PlayerPreloadOption = {
+  /** 同時に読む素材の数。既定は 3。 */
+  concurrency?: number
+}
+
 export type PlayerOptions<P = any> = {
   /** 最後まで行ったら最初へ戻って続ける。既定は false（止まって `ended`）。 */
   loop?: boolean
@@ -39,6 +47,8 @@ export type PlayerOptions<P = any> = {
    * `AudioContext.resume()` は呼ぶ側（利用者の操作の中）で行う前提。`playbackRate` が 1 以外のときは消音。
    */
   audio?: PlayerAudioOption<P>
+  /** 素材の先読み（同時に読む数）。 */
+  preload?: PlayerPreloadOption
 }
 
 /**
@@ -60,19 +70,29 @@ export interface Player<P> {
   /** 全体のコマ数。 */
   readonly duration: number
   readonly failures: readonly AssetFailure[]
+  /** 素材の読み込みの進み具合（数えた素材のうち読み終えた数）。3D モデルは必要になったコマで読むので数えない。 */
+  readonly progress: AssetProgress
   loop: boolean
   playbackRate: number
-  /** 再生を始める。最後まで行って止まっていたら最初から。素材の読み込み中なら、読み終わってから時計が動く。 */
+  /** 再生を始める。最後まで行って止まっていたら最初から。最初のコマを描くまで（素材の読み込み中）は、描いた後に時計が動く。 */
   play(): void
   pause(): void
-  /** コマへ移る（範囲に丸める）。再生中なら、そこから続ける。 */
+  /** コマへ移る（範囲に丸める）。再生中なら、そこから続ける。素材は移った先を優先して読む。 */
   seek(frame: number): void
-  /** props を替える。新しい素材を読み終えたら描き直す。続けて呼ぶと、最後の呼び出しだけが反映される。 */
+  /** props を替える。新しい素材を読み終えたら描き直す（読み込み中は前の絵のまま）。続けて呼ぶと、最後の呼び出しだけが反映される。 */
   setProps(props: P): Promise<void>
   /** イベントを聞く。戻り値は解除する関数。 */
   on(event: PlayerEvent, fn: PlayerListener): () => void
-  /** 時計を止めてイベントを捨てる。canvas はそのまま。 */
+  /** 時計を止めてイベントを捨てる。読み込みも止める。canvas はそのまま。 */
   destroy(): void
+}
+
+type Session = {
+  readonly loader: ProgressiveAssets
+  readonly controller: AbortController
+  readonly scope: AssetScope
+  stopWatching: () => void
+  dispose(): Promise<void>
 }
 
 export function createPlayer<P>(
@@ -87,7 +107,9 @@ export function createPlayer<P>(
   if (!ctx) throw new Error('createPlayer: canvas の 2d コンテキストが取れない')
 
   let curProps = props
-  let assets: LoadedAssets | undefined
+  let session: Session | undefined
+  let pendingSession: Session | undefined
+  let assets: ProgressiveAssets | undefined
   let audio: BrowserAudio | undefined
   let ownedAudioCtx: AudioContext | undefined
   const audioOpt = options.audio
@@ -108,6 +130,15 @@ export function createPlayer<P>(
   let propsToken = 0
   let drawToken = 0
   let preparing = false
+  let firstDrawn = false
+  let redrawQueued = false
+  let resolveFirstDraw!: () => void
+  let rejectFirstDraw!: (e: unknown) => void
+  const firstDraw = new Promise<void>((resolve, reject) => {
+    resolveFirstDraw = resolve
+    rejectFirstDraw = reject
+  })
+  firstDraw.catch(() => {}) // 呼び出し側が見ないときの unhandled rejection を避ける
   const listeners: Record<PlayerEvent, Set<PlayerListener>> = {
     frame: new Set(),
     play: new Set(),
@@ -128,9 +159,14 @@ export function createPlayer<P>(
   }
   applySize(comp.width, comp.height)
 
-  const drawNow = (targetFrame: number, targetProps: P, targetAssets: LoadedAssets) => {
+  const drawNow = (targetFrame: number, targetProps: P, targetAssets: ProgressiveAssets) => {
     drawFrame(ctx, comp, targetProps, targetFrame, targetAssets)
     emit('frame', targetFrame)
+    if (!firstDrawn) {
+      firstDrawn = true
+      resolveFirstDraw()
+      if (wantPlay && !clockOn) startClock()
+    }
   }
 
   const draw = (force = true) => {
@@ -159,6 +195,103 @@ export function createPlayer<P>(
     )
   }
 
+  // 読めた素材が今のコマに出るものなら、まとめて 1 回だけ描き直す
+  const scheduleRedraw = () => {
+    if (redrawQueued) return
+    redrawQueued = true
+    queueMicrotask(() => {
+      redrawQueued = false
+      if (!destroyed && firstDrawn) draw(true)
+    })
+  }
+
+  const watch = (s: Session) => {
+    s.stopWatching = s.loader.onSettle((kind, src) => {
+      if (destroyed || session !== s || !firstDrawn) return
+      if ((kind === 'image' || kind === 'video') && !s.loader.usesAt(frame, kind, src)) return
+      scheduleRedraw()
+    })
+  }
+
+  const createSession = (p: P): Session => {
+    const controller = new AbortController()
+    const scope = cache.scope()
+    const loader = loadAssetsProgressively(comp, p, scope.platform, {
+      signal: controller.signal,
+      ...(options.preload?.concurrency !== undefined && { concurrency: options.preload.concurrency }),
+      frame,
+    })
+    let disposed: Promise<void> | undefined
+    return {
+      loader,
+      controller,
+      scope,
+      stopWatching: () => {},
+      dispose: () => (disposed ??= loader.dispose().then(() => scope.release())),
+    }
+  }
+
+  const drawFirstFrame = async (s: Session) => {
+    while (!destroyed && session === s) {
+      const target = frame
+      s.loader.focus(target)
+      await s.loader.whenSettled(target)
+      if (destroyed || session !== s) return
+      if (frame !== target) continue
+      if (s.loader.needsPrepare) await prepareFrame(comp, curProps, target, s.loader)
+      if (destroyed || session !== s) return
+      if (frame !== target) continue
+      drawToken++
+      preparing = false
+      drawNow(target, curProps, s.loader)
+      return
+    }
+  }
+
+  const loadAudio = async (p: P, signal?: AbortSignal): Promise<BrowserAudio | undefined> => {
+    if (!audioOpt) return undefined
+    if (typeof audioOpt === 'function') return audioOpt(comp, p)
+    const audioCtx = audioOpt === true ? (ownedAudioCtx ??= new AudioContext()) : audioOpt
+    return createBrowserAudio(audioCtx, comp, p, {
+      cache: audioCache,
+      ...(signal && { signal }),
+      frame: () => frame,
+      background: true,
+      concurrency: 3,
+    })
+  }
+
+  const initial = createSession(props)
+  session = initial
+  assets = initial.loader
+  watch(initial)
+  const initialAudio = loadAudio(props, initial.controller.signal)
+  initialAudio.catch(() => {})
+
+  void drawFirstFrame(initial).then(resolveFirstDraw, rejectFirstDraw)
+
+  const ready = (async () => {
+    await firstDraw
+    if (destroyed) return
+    await initial.loader.done
+    const au = await initialAudio.catch(() => undefined)
+    if (destroyed || session !== initial) {
+      au?.stop()
+      return
+    }
+    audio = au
+    await audio?.done
+    if (destroyed) return
+    if (clockOn) {
+      if (rate === 1) audio?.start(frame) // play() が音より先に来た
+    } else if (wantPlay) {
+      startClock()
+    } else {
+      audio?.seek(frame)
+    }
+  })()
+  ready.catch(() => {}) // 呼び出し側が見ないときの unhandled rejection を避ける
+
   const stopClock = () => {
     clockOn = false
     if (raf) cancelAnimationFrame(raf)
@@ -169,7 +302,7 @@ export function createPlayer<P>(
     startFrame = frame
     loopCount = 0
   }
-  const startClock = () => {
+  function startClock() {
     if (clockOn || destroyed) return
     if (!loop && frame >= lastFrame() && duration > 0) frame = 0 // 最後まで行って止まっていたら最初から
     clockOn = true
@@ -191,6 +324,7 @@ export function createPlayer<P>(
         const end = lastFrame()
         const changed = end !== frame
         frame = end
+        session?.loader.focus(frame)
         if (changed) draw(true)
         stopClock()
         audio?.stop()
@@ -206,6 +340,7 @@ export function createPlayer<P>(
       if (wrapped && rate === 1) audio?.seek(next)
       if (next !== frame) {
         frame = next
+        session?.loader.focus(frame)
         draw(false)
       }
     } catch (e) {
@@ -216,56 +351,6 @@ export function createPlayer<P>(
     }
     raf = requestAnimationFrame(tick)
   }
-
-  const loadAudio = async (p: P): Promise<BrowserAudio | undefined> => {
-    if (!audioOpt) return undefined
-    if (typeof audioOpt === 'function') return audioOpt(comp, p)
-    const audioCtx = audioOpt === true ? (ownedAudioCtx ??= new AudioContext()) : audioOpt
-    return createBrowserAudio(audioCtx, comp, p, { cache: audioCache })
-  }
-
-  const load = async (p: P): Promise<{ assets: LoadedAssets; audio: BrowserAudio | undefined }> => {
-    const scope = cache.scope()
-    try {
-      const [a, au] = await Promise.all([loadAssets(comp, p, scope.platform), loadAudio(p)])
-      // 捨てるときに、この読み込みが使った素材も手放す
-      let disposed: Promise<void> | undefined
-      const assets: LoadedAssets = {
-        ...a,
-        dispose: () => (disposed ??= a.dispose().then(() => scope.release())),
-      }
-      return { assets, audio: au }
-    } catch (e) {
-      await scope.release()
-      throw e
-    }
-  }
-
-  const ready = load(props).then(async ({ assets: a, audio: au }) => {
-    if (destroyed) {
-      au?.stop()
-      await a.dispose()
-      return
-    }
-    const initFrame = frame
-    if (a.needsPrepare) await prepareFrame(comp, curProps, initFrame, a)
-    if (destroyed) {
-      au?.stop()
-      await a.dispose()
-      return
-    }
-    assets = a
-    audio = au
-    if (frame === initFrame) {
-      drawToken++
-      drawNow(frame, curProps, a)
-    } else {
-      draw(true)
-    }
-    if (wantPlay) startClock()
-    else audio?.seek(frame)
-  })
-  ready.catch(() => {}) // 呼び出し側が見ないときの unhandled rejection を避ける
 
   return {
     ready,
@@ -280,6 +365,9 @@ export function createPlayer<P>(
     },
     get failures() {
       return assets?.failures ?? []
+    },
+    get progress() {
+      return (pendingSession ?? session)?.loader.progress ?? { loaded: 0, total: 0 }
     },
     get loop() {
       return loop
@@ -302,7 +390,7 @@ export function createPlayer<P>(
     play() {
       if (destroyed || wantPlay) return
       wantPlay = true
-      if (assets) startClock()
+      if (firstDrawn) startClock()
     },
     pause() {
       if (!wantPlay) return
@@ -317,38 +405,54 @@ export function createPlayer<P>(
       if (destroyed) return
       frame = clamp(f)
       if (clockOn) rebase()
+      session?.loader.focus(frame)
       audio?.seek(frame)
-      draw(true)
+      if (firstDrawn) draw(true)
       emit('seek', frame)
     },
     async setProps(next) {
       if (destroyed) return
       const token = ++propsToken
-      const { assets: a, audio: au } = await load(next)
+      const stale = pendingSession
+      pendingSession = undefined
+      if (stale) {
+        stale.controller.abort()
+        void stale.dispose()
+      }
+      const s = createSession(next)
+      pendingSession = s
+      const auP = loadAudio(next, s.controller.signal)
+      auP.catch(() => {})
+      await s.loader.done.catch(() => {})
+      const au = await auP.catch(() => undefined)
       if (destroyed || token !== propsToken) {
         au?.stop()
-        await a.dispose()
+        await s.dispose()
         return
       }
       const nextDuration = compositionMeta(comp, next).durationInFrames
       const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
-      if (a.needsPrepare) await prepareFrame(comp, next, nextFrame, a)
+      s.loader.focus(nextFrame)
+      if (s.loader.needsPrepare) await prepareFrame(comp, next, nextFrame, s.loader).catch(() => {})
       if (destroyed || token !== propsToken) {
         au?.stop()
-        await a.dispose()
+        await s.dispose()
         return
       }
-      const prevAssets = assets
+      const prev = session
       const prevAudio = audio
-      curProps = next
-      assets = a
+      pendingSession = undefined
+      session = s
+      assets = s.loader
       audio = au
+      curProps = next
       duration = nextDuration
       fps = comp.fps
       frame = nextFrame
       applySize(comp.width, comp.height)
+      watch(s)
+      prev?.stopWatching()
       prevAudio?.stop()
-      if (prevAssets) void prevAssets.dispose()
       if (clockOn) {
         rebase()
         if (rate === 1) audio?.start(frame)
@@ -358,6 +462,8 @@ export function createPlayer<P>(
       drawToken++
       preparing = false
       drawNow(frame, curProps, assets)
+      // 前の期間を手放し終えてから返す（次の setProps が同じ素材を読み直さずに済むように）
+      if (prev) await prev.dispose()
     },
     on(event, fn) {
       listeners[event].add(fn)
@@ -377,9 +483,19 @@ export function createPlayer<P>(
         void ownedAudioCtx.close().catch(() => {})
         ownedAudioCtx = undefined
       }
-      const prevAssets = assets
+      const current = session
+      session = undefined
       assets = undefined
-      if (prevAssets) void prevAssets.dispose()
+      const pending = pendingSession
+      pendingSession = undefined
+      if (current) {
+        current.controller.abort()
+        void current.dispose()
+      }
+      if (pending && pending !== current) {
+        pending.controller.abort()
+        void pending.dispose()
+      }
       for (const s of Object.values(listeners)) s.clear()
     },
   }
