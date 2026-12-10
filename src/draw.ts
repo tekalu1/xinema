@@ -1,9 +1,9 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, ImageNode, LinearGradient, Paint, PathNode, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import type { DrawNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
 import type { AssetStore } from './assets.ts'
-import { videoTimeAt } from './assets.ts'
+import { modelTimeAt, videoTimeAt } from './assets.ts'
 
 /** 描くのに使う Canvas2D の部分（DOM の CanvasRenderingContext2D と Skia のどちらも満たす）。 */
 export interface Canvas2D {
@@ -112,7 +112,7 @@ function applyCommon(ctx: Canvas2D, c: Common, box: Box, anchor?: [number, numbe
   if (c.opacity !== undefined) ctx.globalAlpha *= c.opacity
 }
 
-type Env = { width: number; height: number; fps: number; assets: AssetStore }
+type Env = { width: number; height: number; fps: number; frame: number; modelSlot: number; assets: AssetStore }
 
 function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: number | undefined; height?: number | undefined }, env: Env): Box {
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
@@ -133,6 +133,8 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
       return drawImageNode(ctx, node, env)
     case 'video':
       return drawVideoNode(ctx, node, env)
+    case 'model':
+      return drawModelNode(ctx, node, env)
     case 'text':
       return drawText(ctx, node, env)
     case 'path':
@@ -204,6 +206,20 @@ function drawImageNode(ctx: Canvas2D, n: ImageNode, env: Env) {
   } else {
     drawPlaceholder(ctx, box, n.alt)
   }
+  ctx.restore()
+}
+
+function drawModelNode(ctx: Canvas2D, n: ModelNode, env: Env) {
+  const box = boxOf(n, env)
+  const slot = env.modelSlot++
+  ctx.save()
+  applyCommon(ctx, n, box)
+  ctx.beginPath()
+  ctx.rect(box.x, box.y, box.w, box.h)
+  ctx.clip()
+  const frame = env.assets.modelImage?.(env.frame, slot)
+  if (frame) ctx.drawImage(frame as never, box.x, box.y, box.w, box.h)
+  else drawPlaceholder(ctx, box, n.alt)
   ctx.restore()
 }
 
@@ -341,7 +357,7 @@ export function drawFrame<P>(
   assets: AssetStore,
 ): void {
   const { width, height, fps } = compositionMeta(comp, props)
-  const env: Env = { width, height, fps, assets }
+  const env: Env = { width, height, fps, frame, modelSlot: 0, assets }
   const bg = comp.background ?? '#000000'
   ctx.save()
   ctx.globalAlpha = 1
@@ -363,21 +379,36 @@ export async function prepareFrame<P>(
   assets: AssetStore,
 ): Promise<void> {
   const { width, height, fps } = compositionMeta(comp, props)
-  const env: Env = { width, height, fps, assets }
+  const env: Env = { width, height, fps, frame, modelSlot: 0, assets }
   const jobs: Promise<void>[] = []
-  for (const node of resolveFrame(comp, props, frame)) collectVideoJobs(node, env, jobs)
+  for (const node of resolveFrame(comp, props, frame)) collectPrepareJobs(node, env, jobs)
   await Promise.all(jobs)
 }
 
-function collectVideoJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): void {
+function collectPrepareJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): void {
   if (node.type === 'group') {
-    for (const c of node.children) collectVideoJobs(c as DrawNode, env, jobs)
+    for (const c of node.children) collectPrepareJobs(c as DrawNode, env, jobs)
     return
   }
-  if (node.type !== 'video') return
-  const src = env.assets.video(node.src)
-  if (!src) return
+  if (node.type === 'video') {
+    const src = env.assets.video(node.src)
+    if (!src) return
+    const box = boxOf(node, env)
+    const t = videoTimeAt(node, node.at ?? 0, env.fps, src.duration)
+    jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }))
+    return
+  }
+  if (node.type !== 'model') return
+  const slot = env.modelSlot++
   const box = boxOf(node, env)
-  const t = videoTimeAt(node, node.at ?? 0, env.fps, src.duration)
-  jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }))
+  const target = { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }
+  const time = modelTimeAt(node, node.at ?? 0, env.fps)
+  jobs.push(
+    (async () => {
+      const src = await env.assets.prepareModel?.(node.src, env.frame)
+      if (!src) return
+      const image = await src.render(time, target, { clip: node.clip, camera: node.camera, light: node.light, color: node.color, loop: node.loop, slot })
+      env.assets.setModelImage?.(env.frame, slot, image)
+    })(),
+  )
 }

@@ -84,7 +84,7 @@ function resolveNode(node: Node, frame: number, out: DrawNode[]): void {
     case 'sound':
       return // 音は描かない（audioTracks が受け持つ）
     default:
-      out.push(node.type === 'video' ? { ...node, at: frame } : node)
+      out.push(node.type === 'video' || node.type === 'model' ? { ...node, at: frame } : node)
   }
 }
 
@@ -102,6 +102,15 @@ export function collectVideoSources(nodes: readonly DrawNode[], into: Set<string
   for (const n of nodes) {
     if (n.type === 'video') into.add(n.src)
     else if (n.type === 'group') collectVideoSources(n.children as DrawNode[], into)
+  }
+  return into
+}
+
+/** コマの木から、使う 3D モデルの URL を集める。 */
+export function collectModelSources(nodes: readonly DrawNode[], into: Set<string> = new Set()): Set<string> {
+  for (const n of nodes) {
+    if (n.type === 'model') into.add(n.src)
+    else if (n.type === 'group') collectModelSources(n.children as DrawNode[], into)
   }
   return into
 }

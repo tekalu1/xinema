@@ -9,35 +9,74 @@
     ".": "./src/index.ts",
     "./browser": "./src/browser.ts",
     "./node": "./src/node.ts",
-    "./react": "./src/react.tsx"
+    "./react": "./src/react.tsx",
+    "./three": "./src/three.ts",
+    "./node-3d": "./src/node-3d.ts"
   },
   "scripts": {
     "prepare": "node scripts/enable-git-hooks.cjs",
     "lint:decisions": "node scripts/lint-decisions.mjs",
     "typecheck": "tsc -p .",
     "pretest": "npm run lint:decisions && npm run typecheck",
-    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"tests/*.test.ts\""
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"tests/*.test.ts\"",
+    "bench:3d": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/bench-3d.ts"
   },
   "devDependencies": {
+    "@gltf-transform/core": "4.5.1",
+    "@gltf-transform/extensions": "4.5.1",
+    "@gltf-transform/functions": "4.5.1",
     "@napi-rs/canvas": "1.2.1",
     "@types/node": "22.20.7",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "@types/three": "0.187.0",
     "ajv": "8.20.0",
+    "draco3dgltf": "1.5.9",
     "esbuild": "0.28.2",
+    "meshoptimizer": "1.3.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "three": "0.187.0",
     "typescript": "7.0.2",
+    "webgpu": "0.6.2",
     "yaml": "2.9.1"
   },
   "engines": {
     "node": ">=22.16.0"
   },
   "peerDependencies": {
-    "react": ">=18"
+    "react": ">=18",
+    "three": ">=0.187.0",
+    "webgpu": ">=0.6.2",
+    "@gltf-transform/core": ">=4.5.1",
+    "@gltf-transform/functions": ">=4.5.1",
+    "@gltf-transform/extensions": ">=4.5.1",
+    "draco3dgltf": ">=1.5.9",
+    "meshoptimizer": ">=1.3.0"
   },
   "peerDependenciesMeta": {
     "react": {
+      "optional": true
+    },
+    "three": {
+      "optional": true
+    },
+    "webgpu": {
+      "optional": true
+    },
+    "@gltf-transform/core": {
+      "optional": true
+    },
+    "@gltf-transform/functions": {
+      "optional": true
+    },
+    "@gltf-transform/extensions": {
+      "optional": true
+    },
+    "draco3dgltf": {
+      "optional": true
+    },
+    "meshoptimizer": {
       "optional": true
     }
   }

@@ -99,6 +99,15 @@ export function createAssetCache(inner: Platform): AssetCache {
           }
           return p
         },
+        ...(inner.loadModel
+          ? {
+              // 3D はメモリを守るため入れ物に留めず、読み込み側（loadAssets）の窓に任せる
+              loadModel: (src: string) => {
+                if (released) return Promise.reject(new Error('素材の読み込み期間はもう終わっている'))
+                return inner.loadModel!(src)
+              },
+            }
+          : {}),
         ...(inner.loadVideo
           ? {
               loadVideo: (src: string) => {

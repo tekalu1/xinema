@@ -1,7 +1,8 @@
 {
   "areas": {
     "app": [
-      "src/"
+      "src/",
+      "vendor/"
     ],
     "repository": [
       ".githooks/",
