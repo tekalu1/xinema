@@ -82,7 +82,15 @@ export type BrowserModelOptions = ThreeRuntimeOptions & {
 
 export function createBrowserModelPlatform(options: BrowserModelOptions = {}): Platform {
   const base = options.base ?? browserPlatform
+  const dracoLoader = options.dracoDecoderPath === undefined ? undefined : new DRACOLoader().setDecoderPath(options.dracoDecoderPath)
+  const ktx2Loader = options.ktx2TranscoderPath === undefined ? undefined : new KTX2Loader().setTranscoderPath(options.ktx2TranscoderPath)
   let rendererPromise: Promise<BrowserThreeRenderer> | undefined
+  let ktx2SupportPromise: Promise<KTX2Loader> | undefined
+  let closePromise: Promise<void> | undefined
+  const createRenderer = async (): Promise<BrowserThreeRenderer> => {
+    rendererPromise ??= BrowserThreeRenderer.create()
+    return rendererPromise
+  }
   const host: ThreeHost = {
     async readSource(src) {
       if (src.startsWith('data:')) {
@@ -97,10 +105,18 @@ export function createBrowserModelPlatform(options: BrowserModelOptions = {}): P
       return new URL(uri, baseSrc).toString()
     },
     decodeImage: decodeInBrowser,
-    createRenderer: async () => {
-      rendererPromise ??= BrowserThreeRenderer.create()
-      return rendererPromise
+    configureLoader: async (loader) => {
+      if (dracoLoader) loader.setDRACOLoader(dracoLoader)
+      if (ktx2Loader) {
+        const ktx2 = ktx2Loader
+        ktx2SupportPromise ??= createRenderer().then((renderer) => {
+          ktx2.detectSupport(renderer.raw)
+          return ktx2
+        })
+        loader.setKTX2Loader(await ktx2SupportPromise)
+      }
     },
+    createRenderer,
   }
   const runtime = new ThreeModelRuntime(host, options)
   return {
@@ -108,6 +124,13 @@ export function createBrowserModelPlatform(options: BrowserModelOptions = {}): P
     loadFont: (font) => base.loadFont(font),
     ...(base.loadVideo ? { loadVideo: (src: string) => base.loadVideo!(src) } : {}),
     loadModel: (src) => runtime.loadModel(src),
-    close: () => runtime.dispose(),
+    close: () => (closePromise ??= (async () => {
+      try {
+        await runtime.dispose()
+      } finally {
+        dracoLoader?.dispose()
+        ktx2Loader?.dispose()
+      }
+    })()),
   }
 }

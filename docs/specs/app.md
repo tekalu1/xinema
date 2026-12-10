@@ -20,7 +20,7 @@ The `model` node is part of the core scene tree (`model(src, props)` in the `xin
 
 ## Sources and loading
 
-`src` is a GLB path or URL, or a built-in shape: `builtin:orb`, `builtin:cube`, `builtin:ring`, `builtin:cone` (colored with `color`). GLB files load through `GLTFLoader` with PBR materials, skeletons, morph targets, Draco, meshopt and KTX2. In Node, Draco files are decoded to plain GLB with glTF Transform before loading, and images are decoded with Skia. The clip is chosen by `clip` (name or index, default the first) and played at `time + frame / fps * playbackRate`; `loop` wraps it, otherwise it holds the last pose. A missing clip name is an error.
+`src` is a GLB path or URL, or a built-in shape: `builtin:orb`, `builtin:cube`, `builtin:ring`, `builtin:cone` (colored with `color`). GLB files load through `GLTFLoader` with PBR materials, skeletons, morph targets and meshopt. The browser entry attaches a `DRACOLoader` when `dracoDecoderPath` is passed and a `KTX2Loader` when `ktx2TranscoderPath` is passed, and `platform.close()` disposes them. In Node, Draco files are decoded to plain GLB with glTF Transform before loading, and images are decoded with Skia. The clip is chosen by `clip` (name or index, default the first) and played at `time + frame / fps * playbackRate`; `loop` wraps it, otherwise it holds the last pose. A missing clip name is an error.
 
 When a model cannot be loaded, the failure is recorded in `assets.failures` and a placeholder frame (with `alt`) is drawn.
 

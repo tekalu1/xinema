@@ -1,6 +1,9 @@
 // 試験用: 3D の素材（GLB）をコードで作る。置けないライセンスの素材は使わず、形・骨組み・動き・質感を自分で組み立てる。
 import { Document, NodeIO } from '@gltf-transform/core'
+import { KHRDracoMeshCompression } from '@gltf-transform/extensions'
+import { draco } from '@gltf-transform/functions'
 import { createCanvas } from '@napi-rs/canvas'
+import draco3d from 'draco3dgltf'
 
 /** 質感の PNG（市松模様）。 */
 export async function checkerPng(size: number, a = '#ffcc00', b = '#1166ff'): Promise<Uint8Array> {
@@ -99,4 +102,14 @@ export async function makeGlb(options: MakeGlbOptions = {}): Promise<Uint8Array>
   scene.addChild(node)
   doc.getRoot().setDefaultScene(scene)
   return new NodeIO().writeBinary(doc)
+}
+
+/** Draco 圧縮した板の GLB。ブラウザー側の decoder の試験に使う。 */
+export async function makeDracoGlb(options: MakeGlbOptions = {}): Promise<Uint8Array> {
+  const io = new NodeIO().registerExtensions([KHRDracoMeshCompression]).registerDependencies({
+    'draco3d.encoder': await draco3d.createEncoderModule(),
+  })
+  const document = await io.readBinary(await makeGlb(options))
+  await document.transform(draco())
+  return io.writeBinary(document)
 }
