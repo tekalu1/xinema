@@ -14,6 +14,7 @@ A scene is plain TypeScript: a function from props and a frame number to a tree 
 - H.264 via NVENC when available, x264 otherwise
 - Rects, paths (SVG path shapes with fill, stroke and shadow), text, images, gradients, fonts, video and sound nodes; `seq` / `series` for timing; `interpolate`, `spring` and easing helpers
 - Audio mixing into the exported MP4 and Web Audio playback in the browser
+- 3D models (`model` node): GLB files (PBR, skeletons, morph targets, Draco, meshopt, KTX2) and built-in shapes, rendered with three.js in the browser and with Dawn (WebGPU) in Node; memory guards for long exports
 
 ## Requirements
 
@@ -21,6 +22,7 @@ A scene is plain TypeScript: a function from props and a frame number to a tree 
 - `ffmpeg` and `ffprobe` on your `PATH` (Node export only)
 - [`@napi-rs/canvas`](https://www.npmjs.com/package/@napi-rs/canvas) (Node export only; install it yourself)
 - `react` >= 18 (optional, only for `xinema/react`)
+- `three` (optional, only for 3D models) and, for 3D in Node, `webgpu` (Dawn) and a Vulkan driver (see [3D models](#3d-models))
 
 ## Installation
 
@@ -133,13 +135,42 @@ node dist/render.mjs
 
 Inside a clone of this repository no bundling is needed: put `scene.ts` and `render.ts` in the clone and run `node --experimental-strip-types render.ts`.
 
+## 3D models
+
+`model('hero.glb', { clip: 'walk', loop: true })` places a 3D model in a scene. The source is a GLB path or URL, or a built-in shape (`builtin:orb`, `builtin:cube`, `builtin:ring`, `builtin:cone`; set `color`). Inside a `seq` the animation clip starts at the start of the interval. `camera` (`yaw`, `pitch`, `distance`, `fov`) and `light` adjust the view; the camera is fitted to the model by default.
+
+3D lives behind two separate entry points, so scenes without models never load three.js:
+
+```ts
+// Browser preview (three.js WebGPURenderer, falls back to WebGL)
+import { createPlayer } from 'xinema/browser'
+import { createBrowserModelPlatform } from 'xinema/three'
+const player = createPlayer(canvas, comp, props, {
+  platform: createBrowserModelPlatform({ dracoDecoderPath: '/draco/', ktx2TranscoderPath: '/basis/' }),
+})
+
+// Node export (Dawn + SwiftShader)
+import { renderVideoWithModels } from 'xinema/node-3d'
+await renderVideoWithModels(comp, props, { out: 'out.mp4', memoryLimitBytes: 768 * 1024 * 1024 })
+```
+
+Install the optional dependencies you need: `three` for the browser; `three`, `webgpu` and, for Draco or texture and mesh preparation, `@gltf-transform/core`, `@gltf-transform/extensions` and `draco3dgltf` for Draco files, and `@gltf-transform/functions` and `meshoptimizer` for `prepareGlbModel`, in Node.
+
+**Vulkan in Node.** On linux-x64 xinema ships its own software Vulkan driver (SwiftShader, Apache-2.0, under `vendor/swiftshader/`) and selects it automatically; the system only needs the Vulkan loader (`apt install libvulkan1`). On Windows and macOS Dawn uses the native GPU API; if no adapter can be created, the export stops with an error that says what is missing instead of failing silently.
+
+**Memory guards.** Each export creates one renderer and loads each GLB once. A model is loaded when its first frame is prepared and disposed when its interval has ended (a small look-behind window excepted), so only the models visible around the current frame are resident. `measureGlbWeight(bytes)` reads a GLB's triangles and texture pixels and estimates its memory, and `sumModelWeights(weights)` adds up what is visible at the same time; use them to warn before accepting an upload. `prepareGlbModel(bytes, { maxTextureSize, maxTriangles })` (Node) shrinks textures and simplifies meshes. When the estimate of what is resident exceeds `memoryLimitBytes` (default 512 MiB, including a fixed overhead for the renderer), the export throws a `ModelMemoryError` that names the numbers instead of being killed by the OS. See [`docs/specs/app.md`](docs/specs/app.md) for the measured figures.
+
+`renderVideoWithModels` closes its renderer itself. If you build a platform with `createBrowserModelPlatform` or `createNodeModelPlatform`, call `platform.close()` when you are done to release the GPU resources.
+
+`npm run bench:3d` runs a long, heavy 3D export (1,800 frames by default) and prints time and peak memory. It is not part of `npm test`.
+
 ## Audio
 
 Add `sound('./music.mp3', { volume: 0.5 })` to a `seq` (or use `video(src, { muted: false })`). `renderVideo` then mixes the audio and muxes it into the MP4 automatically; pass `audio: false` to disable it, or `audio: 'file.m4a'` to use your own track. In the browser, pass an `AudioContext` as the player's `audio` option (or `<Preview audio>`) and call `audioContext.resume()` from a user gesture. Audio is muted when `playbackRate` is not `1`.
 
 ## API
 
-Four entry points:
+Six entry points:
 
 | Import | Contents |
 | --- | --- |
@@ -147,6 +178,8 @@ Four entry points:
 | `xinema/browser` | `createPlayer`, `browserPlatform`, `createBrowserAudio` |
 | `xinema/node` | `renderVideo`, `joinChunks`, `renderAudio`, `mixAudio`, `nodePlatform` |
 | `xinema/react` | `<Preview>` |
+| `xinema/three` | `createBrowserModelPlatform`, `measureGlbWeight`, `sumModelWeights`, `ModelMemoryError` |
+| `xinema/node-3d` | `renderVideoWithModels`, `createNodeModelPlatform`, `prepareGlbModel`, `measureGlbWeight`, `sumModelWeights`, `ModelMemoryError`, `swiftshaderIcdPath` |
 
 Options are documented in the TSDoc comments in [`src/`](src).
 

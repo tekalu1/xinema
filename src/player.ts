@@ -135,7 +135,7 @@ export function createPlayer<P>(
 
   const draw = (force = true) => {
     if (!assets || destroyed) return
-    if (!assets.hasVideo) {
+    if (!assets.needsPrepare) {
       drawToken++
       drawNow(frame, curProps, assets)
       return
@@ -248,7 +248,7 @@ export function createPlayer<P>(
       return
     }
     const initFrame = frame
-    if (a.hasVideo) await prepareFrame(comp, curProps, initFrame, a)
+    if (a.needsPrepare) await prepareFrame(comp, curProps, initFrame, a)
     if (destroyed) {
       au?.stop()
       await a.dispose()
@@ -332,7 +332,7 @@ export function createPlayer<P>(
       }
       const nextDuration = compositionMeta(comp, next).durationInFrames
       const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
-      if (a.hasVideo) await prepareFrame(comp, next, nextFrame, a)
+      if (a.needsPrepare) await prepareFrame(comp, next, nextFrame, a)
       if (destroyed || token !== propsToken) {
         au?.stop()
         await a.dispose()

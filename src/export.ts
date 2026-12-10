@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import type { Composition } from './composition.ts'
 import { compositionMeta } from './composition.ts'
 import { nodePlatform, createFrameCanvas } from './node.ts'
-import type { LoadedAssets } from './assets.ts'
+import type { LoadedAssets, Platform } from './assets.ts'
 import { loadAssets } from './assets.ts'
 import { audioTracks } from './audio.ts'
 import { renderAudio } from './export-audio.ts'
@@ -34,6 +34,8 @@ export type RenderVideoOptions = {
   onProgress?: (done: number, total: number) => void
   /** 中断の合図。残った ffmpeg のプロセスと一時ファイルは消す。 */
   signal?: AbortSignal
+  /** 素材の読み込み方。3D を使うときは `xinema/node-3d` の Platform を渡す。 */
+  platform?: Platform
 }
 
 class RenderAbortError extends Error {
@@ -102,7 +104,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
 
   try {
     // 素材は ffmpeg を起こす前に読む（読んでいる間に ffmpeg を待たせない・読み込みに失敗しても ffmpeg は要らない）
-    const assetsPromise = loadAssets(comp, props, nodePlatform)
+    const assetsPromise = loadAssets(comp, props, opts.platform ?? nodePlatform)
     assetsPromise.then(
       (a) => {
         if (disposed) void a.dispose()
@@ -159,7 +161,7 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     let done = 0
     for (let f = from; f < to; f++) {
       if (opts.signal?.aborted) throw new RenderAbortError()
-      if (assets.hasVideo) {
+      if (assets.needsPrepare) {
         await Promise.race([prepareFrame(comp, props, f, assets), aborted])
         if (opts.signal?.aborted) throw new RenderAbortError()
       }

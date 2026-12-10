@@ -113,6 +113,56 @@ export type PathNode = {
 
 export type VideoFit = 'cover' | 'contain'
 
+/** 3D のモデルのカメラ。`yaw`・`pitch` は度、distance は自動で合わせた距離に掛ける倍率。 */
+export type ModelCamera = {
+  readonly yaw?: number
+  readonly pitch?: number
+  readonly distance?: number
+  readonly fov?: number
+}
+
+/** 3D のモデルを照らす光。 */
+export type ModelLight = {
+  readonly sky?: string
+  readonly ground?: string
+  readonly hemisphere?: number
+  readonly directional?: number
+  readonly direction?: readonly [number, number, number]
+}
+
+/** 組み込みの 3D の形。 */
+export type BuiltinModelSource = 'builtin:orb' | 'builtin:cube' | 'builtin:ring' | 'builtin:cone'
+
+/**
+ * 3D のモデル。GLB のパス・URL、または組み込みの形（`builtin:orb` など）。
+ * 描くには `xinema/three`（ブラウザー）か `xinema/node-3d`（書き出し）の Platform が要る。
+ */
+export type ModelNode = {
+  readonly type: 'model'
+  readonly src: string
+  /** 枠。既定は画面いっぱい。 */
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  /** 使うアニメーションのクリップ（名前か番号）。既定は最初のクリップ。 */
+  readonly clip?: string | number
+  /** 区間の始まりに相当するクリップの時刻（秒）。既定 0。 */
+  readonly time?: number
+  /** クリップの終わりに来たら始めに戻る。 */
+  readonly loop?: boolean
+  /** クリップを進める速さ。既定 1。 */
+  readonly playbackRate?: number
+  readonly camera?: ModelCamera
+  readonly light?: ModelLight
+  /** 組み込みの形の色（CSS の色）。GLB では使わない。 */
+  readonly color?: string
+  /** 読み込みに失敗したとき、代わりの枠に出す文字。 */
+  readonly alt?: string
+  /** 解いたあとに付く、そのコマ（区間の中では 0 始まり）。`model()` では付けない。 */
+  readonly at?: number
+} & Common
+
 export type VideoNode = {
   readonly type: 'video'
   readonly src: string
@@ -168,10 +218,10 @@ export type SoundNode = {
   readonly loop?: boolean
 }
 
-export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | VideoNode | SeqNode | SeriesNode | SoundNode
+export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode | SeqNode | SeriesNode | SoundNode
 
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
-export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | VideoNode
+export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode
 
 export function linearGradient(angle: number, stops: readonly GradientStop[]): LinearGradient {
   return { type: 'linear', angle, stops }
@@ -210,6 +260,11 @@ export function sound(src: string, props: Omit<SoundNode, 'type' | 'src'> = {}):
     if (!(s >= 0) || (e !== undefined && !(e > s))) throw new Error(`sound: trim が正しくない ([${s}, ${e}])`)
   }
   return { type: 'sound', src, ...props }
+}
+
+/** 3D のモデル。`seq` の中では区間の始まりが `time` の時刻になる。 */
+export function model(src: string, props: Omit<ModelNode, 'type' | 'src' | 'at'> = {}): ModelNode {
+  return { type: 'model', src, ...props }
 }
 
 /** 動画。`seq` の中では区間の始まりが動画の 0 秒（`trim` があればその始め）になる。 */

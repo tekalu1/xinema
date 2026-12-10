@@ -1,0 +1,10 @@
+SwiftShader Vulkan driver (software rasterizer)
+
+Files in linux-x64/ are the prebuilt Vulkan ICD from SwiftShader
+(https://github.com/google/swiftshader), as redistributed by the npm package
+@onirenaud/swiftshader-vulkan 0.1.0 (Apache License 2.0).
+
+SwiftShader is Copyright (c) Google LLC and its contributors and is licensed
+under the Apache License, Version 2.0; the license text is in LICENSE next to
+this file. It is used unmodified. xinema selects it on linux-x64 only (see
+src/node-3d.ts) so that 3D exports run without a GPU.
