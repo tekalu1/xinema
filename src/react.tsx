@@ -5,7 +5,8 @@ import type { CSSProperties, ForwardedRef, ReactElement, Ref } from 'react'
 import type { Composition } from './composition.ts'
 import type { Platform } from './assets.ts'
 import { createPlayer } from './player.ts'
-import type { Player, PlayerAudioOption } from './player.ts'
+import type { AssetProgress } from './progressive.ts'
+import type { Player, PlayerAudioOption, PlayerPreloadOption } from './player.ts'
 
 export type PreviewProps<P> = {
   comp: Composition<P>
@@ -23,6 +24,8 @@ export type PreviewProps<P> = {
    * `playbackRate` が `1` 以外のときは音を鳴らさない（消音）。
    */
   audio?: PlayerAudioOption<P>
+  /** 素材の先読み（同時に読む数）。 */
+  preload?: PlayerPreloadOption
   className?: string
   /** canvas の大きさは場面の大きさ（画素）。見た目の大きさは CSS で決める。 */
   style?: CSSProperties
@@ -36,6 +39,8 @@ export type PreviewHandle<P> = {
   readonly frame: number
   readonly playing: boolean
   readonly duration: number
+  /** 素材の読み込みの進み具合。 */
+  readonly progress: AssetProgress
   play(): void
   pause(): void
   seek(frame: number): void
@@ -81,6 +86,9 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       get duration() {
         return playerRef.current?.duration ?? 0
       },
+      get progress() {
+        return playerRef.current?.progress ?? { loaded: 0, total: 0 }
+      },
       play: () => playerRef.current?.play(),
       pause: () => playerRef.current?.pause(),
       seek: (f) => playerRef.current?.seek(f),
@@ -106,6 +114,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       ...(cur.playbackRate !== undefined && { playbackRate: cur.playbackRate }),
       ...(p.platform && { platform: p.platform }),
       ...(p.audio !== undefined && { audio: p.audio }),
+      ...(p.preload && { preload: p.preload }),
     })
     playerRef.current = player
     for (const s of subs.current) s.off = player.on(s.event, s.fn)

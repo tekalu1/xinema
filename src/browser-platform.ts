@@ -5,6 +5,28 @@ import type { Platform, ImageSource, VideoSource } from './assets.ts'
 /** seeked のあとに rVFC（絵が出た合図）を待つ上限（ミリ秒）。 */
 const RVFC_WAIT_MS = 100
 
+const abortError = () => Object.assign(new Error('読み込みを中断した'), { name: 'AbortError' })
+
+/** `signal` が中断したら `p` を待つのをやめる（`p` 自体は止められないので、呼ぶ側が結果を捨てる）。 */
+function withAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
 /** `<video>` に包んだ VideoSource。`seek` でコマを合わせ、`play` で再生に任せる（再生機用）。 */
 class BrowserVideoSource implements VideoSource {
   readonly width: number
@@ -22,7 +44,8 @@ class BrowserVideoSource implements VideoSource {
     this.duration = Number.isFinite(el.duration) ? el.duration : undefined
   }
 
-  static async open(src: string): Promise<BrowserVideoSource> {
+  static async open(src: string, signal?: AbortSignal): Promise<BrowserVideoSource> {
+    if (signal?.aborted) throw abortError()
     const el = document.createElement('video')
     el.muted = true
     el.preload = 'auto'
@@ -31,13 +54,21 @@ class BrowserVideoSource implements VideoSource {
     // 文書に繋がないと seek で絵が更新されない環境がある
     el.style.display = 'none'
     ;(document.body ?? document.documentElement).appendChild(el)
-    try {
-      await new Promise<void>((ok, fail) => {
-        el.addEventListener('loadedmetadata', () => ok(), { once: true })
-        el.addEventListener('error', () => fail(new Error(`動画を読めない: ${src}`)), { once: true })
-      })
-    } catch (e) {
+    const stop = () => {
+      el.removeAttribute('src')
+      el.load()
       el.remove()
+    }
+    try {
+      await withAbort(
+        new Promise<void>((ok, fail) => {
+          el.addEventListener('loadedmetadata', () => ok(), { once: true })
+          el.addEventListener('error', () => fail(new Error(`動画を読めない: ${src}`)), { once: true })
+        }),
+        signal,
+      )
+    } catch (e) {
+      stop()
       throw e
     }
     return new BrowserVideoSource(el)
@@ -113,22 +144,34 @@ class BrowserVideoSource implements VideoSource {
 
 /** ブラウザー用の読み込み。画像は `<img>`、フォントは `FontFace`、動画は `<video>`。 */
 export const browserPlatform: Platform = {
-  async loadImage(src): Promise<ImageSource> {
+  async loadImage(src, signal): Promise<ImageSource> {
+    if (signal?.aborted) throw abortError()
     const img = new Image()
     img.crossOrigin = 'anonymous'
-    img.src = src
-    await img.decode()
-    return img
+    // 中断したら取得をやめる（src を外すと decode も止まる）
+    const onAbort = () => {
+      img.removeAttribute('src')
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      img.src = src
+      await withAbort(img.decode(), signal)
+      return img
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
   },
-  async loadFont(font: FontSpec) {
+  async loadFont(font: FontSpec, signal?: AbortSignal) {
     const face = new FontFace(font.family, `url(${JSON.stringify(font.src)})`, {
       weight: String(font.weight ?? 400),
       style: font.style ?? 'normal',
     })
-    await face.load()
+    await withAbort(face.load(), signal)
+    // 中断されたら、読み終えた結果は捨てる
+    if (signal?.aborted) return
     document.fonts.add(face)
   },
-  async loadVideo(src): Promise<VideoSource> {
-    return BrowserVideoSource.open(src)
+  async loadVideo(src, signal): Promise<VideoSource> {
+    return BrowserVideoSource.open(src, signal)
   },
 }

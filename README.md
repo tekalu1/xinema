@@ -89,6 +89,8 @@ player.play()
 
 The player also offers `pause()`, `seek(frame)`, `setProps(props)` and `on('frame' | 'play' | 'pause' | 'seek' | 'ended', fn)`.
 
+Assets load progressively, starting with what the current frame needs: the first frame is drawn as soon as its images, videos and fonts are available, and the rest keeps loading in the background (seeking re-prioritizes from the new frame). `player.progress` reports `{ loaded, total }` (3D models load on demand and are not counted), and `preload: { concurrency }` sets how many assets load at once (default 3). During playback the clock never waits for an asset: a missing image or video is drawn with the existing placeholder and filled in when it arrives. `ready` still resolves once every asset has loaded.
+
 With React:
 
 ```tsx

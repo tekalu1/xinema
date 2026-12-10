@@ -53,10 +53,11 @@ export interface ModelSource {
 
 /** 動く場所ごとの読み込み。`loadVideo` / `loadModel` が無い Platform では、動画・3D は代わりの枠で描く。 */
 export interface Platform {
-  loadImage(src: string): Promise<ImageSource>
-  loadFont(font: FontSpec): Promise<void>
-  loadVideo?(src: string): Promise<VideoSource>
-  loadModel?(src: string): Promise<ModelSource>
+  /** 読み込みをやめる合図。受け取れる Platform だけが受け取り、省いてもよい。 */
+  loadImage(src: string, signal?: AbortSignal): Promise<ImageSource>
+  loadFont(font: FontSpec, signal?: AbortSignal): Promise<void>
+  loadVideo?(src: string, signal?: AbortSignal): Promise<VideoSource>
+  loadModel?(src: string, signal?: AbortSignal): Promise<ModelSource>
   /** Platform が持つ資源（3D の描画器など）を閉じる。Platform を作った側が、使い終えたら呼ぶ。 */
   close?(): Promise<void>
 }
@@ -94,26 +95,30 @@ const SCAN_SLICE_MS = 8
 const MODEL_KEEP_BEHIND_FRAMES = 2
 const yieldToHost = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
-type ModelInterval = { first: number; last: number }
+/** 素材が見えるコマの区間（両端を含む・全体のコマ番号）。 */
+export type AssetInterval = { first: number; last: number }
 export type AssetSourceUsage = {
   images: Set<string>
   videos: Set<string>
-  /** 3D モデルごとの、見えるコマの区間（両端を含む・全体のコマ番号）。 */
-  models: Map<string, ModelInterval[]>
+  /** 3D モデルごとの、見えるコマの区間。 */
+  models: Map<string, AssetInterval[]>
+  /** 画像・動画ごとの、見えるコマの区間（読み込みの順番を決めるのに使う）。 */
+  imageIntervals: Map<string, AssetInterval[]>
+  videoIntervals: Map<string, AssetInterval[]>
 }
 
-function addModelInterval(models: Map<string, ModelInterval[]>, src: string, first: number, last: number): void {
+function addInterval(map: Map<string, AssetInterval[]>, src: string, first: number, last: number): void {
   if (last < first) return
-  const list = models.get(src) ?? []
+  const list = map.get(src) ?? []
   list.push({ first, last })
-  models.set(src, list)
+  map.set(src, list)
 }
 
-function mergeModelIntervals(models: Map<string, ModelInterval[]>): Map<string, ModelInterval[]> {
-  const out = new Map<string, ModelInterval[]>()
-  for (const [src, list] of models) {
+function mergeIntervals(map: Map<string, AssetInterval[]>): Map<string, AssetInterval[]> {
+  const out = new Map<string, AssetInterval[]>()
+  for (const [src, list] of map) {
     const sorted = [...list].sort((a, b) => a.first - b.first)
-    const merged: ModelInterval[] = []
+    const merged: AssetInterval[] = []
     for (const cur of sorted) {
       const prev = merged[merged.length - 1]
       if (prev && cur.first <= prev.last + 1) prev.last = Math.max(prev.last, cur.last)
@@ -133,62 +138,26 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
   const { durationInFrames } = compositionMeta(comp, props)
   const images = new Set<string>()
   const videos = new Set<string>()
-  const models = new Map<string, ModelInterval[]>()
-  if (durationInFrames <= 0) return { images, videos, models }
+  const models = new Map<string, AssetInterval[]>()
+  const imageIntervals = new Map<string, AssetInterval[]>()
+  const videoIntervals = new Map<string, AssetInterval[]>()
+  if (durationInFrames <= 0) return { images, videos, models, imageIntervals, videoIntervals }
   const roots = renderTree(comp, props)
 
   let sliceStart = performance.now()
   let exact = true
-  const visit = (node: Node, lo: number, hi: number, base: number): void => {
-    switch (node.type) {
-      case 'image':
-        images.add(node.src)
-        return
-      case 'video':
-        videos.add(node.src)
-        return
-      case 'model':
-        addModelInterval(models, node.src, Math.max(0, base + lo), Math.min(durationInFrames - 1, base + hi - 1))
-        return
-      case 'group':
-        for (const c of node.children) visit(c, lo, hi, base)
-        return
-      case 'series':
-        for (const item of node.items) visit(item, lo, hi, base)
-        return
-      case 'seq': {
-        if (!Number.isInteger(node.from) || !Number.isInteger(node.duration)) {
-          exact = false
-          return
-        }
-        const start = Math.max(lo, node.from)
-        const end = Math.min(hi, node.from + node.duration)
-        if (start >= end) return
-        const child = node.child
-        if (typeof child !== 'function') {
-          visit(child, start - node.from, end - node.from, base + node.from)
-          return
-        }
-        for (let f = start; f < end; f++) {
-          const local = f - node.from
-          visit(child(local), local, local + 1, base + node.from)
-        }
-        return
-      }
-      default:
-        return
-    }
-  }
   function* walk(node: Node, lo: number, hi: number, base: number): Generator<void> {
     switch (node.type) {
       case 'image':
         images.add(node.src)
+        addInterval(imageIntervals, node.src, Math.max(0, base + lo), Math.min(durationInFrames - 1, base + hi - 1))
         return
       case 'video':
         videos.add(node.src)
+        addInterval(videoIntervals, node.src, Math.max(0, base + lo), Math.min(durationInFrames - 1, base + hi - 1))
         return
       case 'model':
-        addModelInterval(models, node.src, Math.max(0, base + lo), Math.min(durationInFrames - 1, base + hi - 1))
+        addInterval(models, node.src, Math.max(0, base + lo), Math.min(durationInFrames - 1, base + hi - 1))
         return
       case 'group':
         for (const c of node.children) yield* walk(c, lo, hi, base)
@@ -212,7 +181,7 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
         for (let f = start; f < end; f++) {
           if (performance.now() - sliceStart > SCAN_SLICE_MS) yield
           const local = f - node.from
-          visit(child(local), local, local + 1, base + node.from)
+          yield* walk(child(local), local, local + 1, base + node.from)
         }
         return
       }
@@ -236,20 +205,115 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
     sliceStart = performance.now()
     for (let f = 0; f < durationInFrames; f++) {
       const nodes = resolveNodes(roots, f)
-      collectImageSources(nodes, images)
-      collectVideoSources(nodes, videos)
-      for (const src of collectModelSources(nodes)) addModelInterval(models, src, f, f)
+      for (const src of collectImageSources(nodes)) {
+        images.add(src)
+        addInterval(imageIntervals, src, f, f)
+      }
+      for (const src of collectVideoSources(nodes)) {
+        videos.add(src)
+        addInterval(videoIntervals, src, f, f)
+      }
+      for (const src of collectModelSources(nodes)) addInterval(models, src, f, f)
       if (performance.now() - sliceStart > SCAN_SLICE_MS) {
         await yieldToHost()
         sliceStart = performance.now()
       }
     }
   }
-  return { images, videos, models: mergeModelIntervals(models) }
+  return {
+    images,
+    videos,
+    models: mergeIntervals(models),
+    imageIntervals: mergeIntervals(imageIntervals),
+    videoIntervals: mergeIntervals(videoIntervals),
+  }
 }
 
-function modelNeededSoon(intervals: ModelInterval[] | undefined, frame: number, lookahead: number): boolean {
+function modelNeededSoon(intervals: AssetInterval[] | undefined, frame: number, lookahead: number): boolean {
   return Boolean(intervals?.some((it) => it.last >= frame && it.first <= frame + lookahead))
+}
+
+/** 3D モデルを、使うコマの前後だけ読んで手放す入れ物（loadAssets と段階読み込みが共有する）。 */
+export type ModelStore = {
+  readonly hasModel: boolean
+  model(src: string): ModelSource | undefined
+  prepareModel(src: string, frame: number): Promise<ModelSource | undefined>
+  modelImage(frame: number, slot: number): unknown
+  setModelImage(frame: number, slot: number, image: unknown): void
+  dispose(): Promise<void>
+}
+
+export function createModelStore(
+  models: Map<string, AssetInterval[]>,
+  platform: Platform,
+  failures: AssetFailure[],
+  fps: number,
+): ModelStore {
+  const lookahead = Math.max(1, Math.ceil(fps / 2))
+  const modelMap = new Map<string, ModelSource>()
+  const pendingModels = new Map<string, Promise<ModelSource | undefined>>()
+  const failedModels = new Set<string>()
+  const modelFrames = new Map<string, unknown>()
+  let disposed = false
+
+  const dropModel = (src: string) => {
+    const current = modelMap.get(src)
+    if (!current) return
+    modelMap.delete(src)
+    void current.dispose()
+  }
+  const pruneModels = (frame: number) => {
+    for (const src of [...modelMap.keys()]) {
+      if (!modelNeededSoon(models.get(src), frame, lookahead + MODEL_KEEP_BEHIND_FRAMES)) dropModel(src)
+    }
+  }
+
+  const prepareModel = async (src: string, frame: number): Promise<ModelSource | undefined> => {
+    if (!platform.loadModel || failedModels.has(src) || disposed) return undefined
+    pruneModels(frame)
+    const loaded = modelMap.get(src)
+    if (loaded) return loaded
+    let pending = pendingModels.get(src)
+    if (!pending) {
+      pending = platform.loadModel(src).then(
+        (source) => {
+          pendingModels.delete(src)
+          if (disposed || !modelNeededSoon(models.get(src), frame, lookahead + MODEL_KEEP_BEHIND_FRAMES)) {
+            void source.dispose()
+            return undefined
+          }
+          modelMap.set(src, source)
+          return source
+        },
+        (error) => {
+          pendingModels.delete(src)
+          failedModels.add(src)
+          failures.push({ kind: 'model', src, error })
+          return undefined
+        },
+      )
+      pendingModels.set(src, pending)
+    }
+    return pending
+  }
+
+  return {
+    hasModel: models.size > 0,
+    model: (src) => modelMap.get(src),
+    prepareModel,
+    modelImage: (frame, slot) => modelFrames.get(`${frame}:${slot}`),
+    setModelImage: (frame, slot, image) => {
+      for (const key of [...modelFrames.keys()]) if (!key.startsWith(`${frame}:`)) modelFrames.delete(key)
+      modelFrames.set(`${frame}:${slot}`, image)
+    },
+    async dispose() {
+      disposed = true
+      const loadedModels = [...modelMap.values()]
+      modelMap.clear()
+      modelFrames.clear()
+      await Promise.all(loadedModels.map((m) => m.dispose()))
+    },
+  }
 }
 
 /**
@@ -259,7 +323,6 @@ function modelNeededSoon(intervals: ModelInterval[] | undefined, frame: number, 
 export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Platform): Promise<LoadedAssets> {
   const { fps } = compositionMeta(comp, props)
   const { images, videos, models } = await collectAssetSources(comp, props)
-  const modelLookahead = Math.max(1, Math.ceil(fps / 2))
 
   const failures: AssetFailure[] = []
   const imageMap = new Map<string, ImageSource>()
@@ -293,74 +356,17 @@ export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Pl
     for (const src of models.keys()) failures.push({ kind: 'model', src, error: new Error('この Platform は 3D モデルを読めない') })
   }
 
-  const modelMap = new Map<string, ModelSource>()
-  const pendingModels = new Map<string, Promise<ModelSource | undefined>>()
-  const failedModels = new Set<string>()
-  const modelFrames = new Map<string, unknown>()
-  let disposed = false
-
-  const dropModel = (src: string) => {
-    const current = modelMap.get(src)
-    if (!current) return
-    modelMap.delete(src)
-    void current.dispose()
-  }
-  const pruneModels = (frame: number) => {
-    for (const src of [...modelMap.keys()]) {
-      if (!modelNeededSoon(models.get(src), frame, modelLookahead + MODEL_KEEP_BEHIND_FRAMES)) dropModel(src)
-    }
-  }
-
-  const prepareModel = async (src: string, frame: number): Promise<ModelSource | undefined> => {
-    if (!platform.loadModel || failedModels.has(src) || disposed) return undefined
-    pruneModels(frame)
-    const loaded = modelMap.get(src)
-    if (loaded) return loaded
-    let pending = pendingModels.get(src)
-    if (!pending) {
-      pending = platform.loadModel(src).then(
-        (source) => {
-          pendingModels.delete(src)
-          if (disposed || !modelNeededSoon(models.get(src), frame, modelLookahead + MODEL_KEEP_BEHIND_FRAMES)) {
-            void source.dispose()
-            return undefined
-          }
-          modelMap.set(src, source)
-          return source
-        },
-        (error) => {
-          pendingModels.delete(src)
-          failedModels.add(src)
-          failures.push({ kind: 'model', src, error })
-          return undefined
-        },
-      )
-      pendingModels.set(src, pending)
-    }
-    return pending
-  }
-
+  const modelStore = createModelStore(models, platform, failures, fps)
   return {
     image: (src) => imageMap.get(src),
     video: (src) => videoMap.get(src),
-    model: (src) => modelMap.get(src),
-    prepareModel,
-    modelImage: (frame, slot) => modelFrames.get(`${frame}:${slot}`),
-    setModelImage: (frame, slot, image) => {
-      for (const key of [...modelFrames.keys()]) if (!key.startsWith(`${frame}:`)) modelFrames.delete(key)
-      modelFrames.set(`${frame}:${slot}`, image)
-    },
+    ...modelStore,
     failures,
     hasVideo: videos.size > 0,
     hasModel: models.size > 0,
     needsPrepare: videos.size > 0 || models.size > 0,
     dispose: async () => {
-      // 読み込み中の 3D は、読み終わったときに `disposed` を見て自分で手放す
-      disposed = true
-      const loadedModels = [...modelMap.values()]
-      modelMap.clear()
-      modelFrames.clear()
-      await Promise.all([...[...videoMap.values()].map((v) => v.dispose()), ...loadedModels.map((m) => m.dispose())])
+      await Promise.all([...[...videoMap.values()].map((v) => v.dispose()), modelStore.dispose()])
     },
   }
 }

@@ -46,3 +46,15 @@ Measured with `npm run bench:3d` in a Docker container limited to 4 CPUs and 3 G
 - A 1,800 frame export with 12 light models, four visible at once: 72 seconds, peak 592 MiB. The same length with 6 heavy models (180,000 triangles, 2048 texture), three visible at once: 513 seconds, peak 868 MiB.
 - Resident memory is about 350 MiB plus 1.6 to 3 times the summed estimate of the visible models, so the defaults (512 MiB including the 280 MiB overhead) keep a 3 GiB container well clear of the limit, and refuse two 4096 textures with 500,000 triangles at the same time.
 - The same tests pass on the Windows host GPU; Windows and macOS rendering is otherwise not benchmarked.
+## Progressive preview loading
+
+The browser player (`src/player.ts`) does not wait for the whole composition before the first frame.
+
+- `loadAssetsProgressively` (`src/progressive.ts`) scans the scene once with `collectAssetSources`, which returns each image and video source with the frame intervals where it is visible. Fonts are queued first, then images and videos nearest to the focused frame, through a worker pool whose size is `preload.concurrency` (default 3). 3D models keep the existing windowed loading in `createModelStore` and are not part of the pool or of the progress count.
+- `whenSettled(frame)` resolves when every image and video visible at that frame has loaded or failed; a failure counts as settled and draws the placeholder. The player draws the first frame from it, and `ready` still waits for every asset and for the initial audio decode.
+- `Player.progress` is `{ loaded, total }` over fonts, images and videos.
+- Seeks, `play()` and each playback tick call `focus(frame)`, so the loader re-orders the remaining work from the new position.
+- During playback the clock never waits: an image or video that is still missing draws the existing placeholder and a coalesced redraw fills it in when it arrives; while video or model preparation is pending, that tick's draw is skipped instead of blocking.
+- Audio is decoded nearest-first with a concurrency of 3. `play()` starts the tracks that are decoded, and a track that finishes decoding while playing starts at the current position; an undecoded track stays silent until it arrives instead of holding the clock.
+- `destroy()` and `setProps()` abort the pending loads through an `AbortController`; results that arrive after the abort are dropped, and the previous session's videos and models are disposed. `setProps()` keeps the old picture until the new props' assets have loaded, then swaps.
+- The Node export path (`renderVideo`) still uses `loadAssets` and draws only after every asset is loaded, so exported output does not change.
