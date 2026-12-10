@@ -20,8 +20,8 @@ export type ThreeHost = {
   resolveResource(base: string, uri: string): string
   decodeImage(bytes: Uint8Array, mimeType?: string): Promise<DecodedImage>
   prepareGlb?(bytes: Uint8Array): Promise<Uint8Array>
-  /** GLTFLoader に Draco・KTX2 の decoder をつなぐ。返す関数で、読み終えたあとに decoder（worker）を手放す。 */
-  configureLoader?(loader: GLTFLoader): Promise<() => void>
+  /** GLTFLoader に Draco・KTX2 の decoder をつなぐ。decoder の一生は host を作った Platform が閉める。 */
+  configureLoader?(loader: GLTFLoader): Promise<void>
   createRenderer(): Promise<ThreeRenderer>
 }
 
@@ -167,14 +167,9 @@ async function loadGlb(host: ThreeHost, src: string): Promise<LoadedModel> {
     }
     return { name: 'xinema_image_source' }
   })
-  const release = (await host.configureLoader?.(loader)) ?? (() => {})
+  await host.configureLoader?.(loader)
   const array = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-  let gltf
-  try {
-    gltf = await loader.parseAsync(array, '')
-  } finally {
-    release()
-  }
+  const gltf = await loader.parseAsync(array, '')
   gltf.scene.userData.modelWeight = weight
   return {
     kind: 'glb',
