@@ -22,6 +22,7 @@ export type {
   SeriesNode,
   SoundNode,
   TextLine,
+  TextRun,
   TextNode,
   TextShadow,
   TextStroke,

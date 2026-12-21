@@ -1,6 +1,9 @@
 ---
-title: 3D models (the model node, renderers, memory guards)
+title: Text and 3D models
 paths:
+  - src/nodes.ts
+  - src/draw.ts
+  - src/index.ts
   - src/three.ts
   - src/node-3d.ts
   - src/three-runtime.ts
@@ -8,7 +11,17 @@ paths:
   - vendor/swiftshader/
 ---
 
-## Entry points
+## Text
+
+Each `TextLine` in `text(lines, props)` accepts a string, `{ text, color? }` or `{ runs: readonly TextRun[], color? }`. Each run has `text` and an optional `color`. The first specified color wins in this order — run, line, node, white.
+
+`text([{ runs: [{ text: '合計' }, { text: '52頭', color: '#FFE14D' }, { text: 'を救出' }] }], { font: 'Noto Sans JP', size: 64 })`
+
+Newlines inside runs also start new lines. Preview and export draw each line as a whole for alignment, fitting, stroke and shadow. Color changes use the measured width of the preceding text at the final font size. Keep ligatures and combining marks within one run.
+
+## 3D models
+
+### Entry points
 
 The `model` node is part of the core scene tree (`model(src, props)` in the `xinema` entry). Drawing it needs a platform that can load models, and those live in two optional entry points so that scenes without models never load three.js or Dawn.
 

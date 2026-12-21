@@ -52,7 +52,11 @@ export type ImageNode = {
   readonly alt?: string
 } & Common
 
-export type TextLine = string | { readonly text: string; readonly color?: string }
+/** 行内の文字列。色を省くと行の色、次にノードの色、最後に白を使う。 */
+export type TextRun = { readonly text: string; readonly color?: string }
+
+/** 1 行。例: { runs: [{ text: '合計' }, { text: '52頭', color: '#FFE14D' }, { text: 'を救出' }] } */
+export type TextLine = string | TextRun | { readonly runs: readonly TextRun[]; readonly color?: string }
 
 export type TextStroke = {
   readonly width: number
@@ -65,7 +69,7 @@ export type TextShadow = { readonly x?: number; readonly y?: number; readonly bl
 
 export type TextNode = {
   readonly type: 'text'
-  /** 文字列、または行ごとの配列（行ごとに色を変えられる）。文字列の中の改行も行を分ける。 */
+  /** 文字列、または行ごとの配列（行ごと・行内で色を変えられる）。文字列の中の改行も行を分ける。 */
   readonly lines: readonly TextLine[]
   /** 置く位置（ブロックの中心。align が left / right なら、その端）。既定は画面の中心。 */
   readonly x?: number
@@ -78,7 +82,7 @@ export type TextNode = {
   readonly weight?: number
   /** 行の高さ（size に対する倍率）。既定 1.05。 */
   readonly lineHeight?: number
-  /** 既定は白。行ごとの色が優先。 */
+  /** 既定は白。行と断片の色が優先。 */
   readonly color?: string
   readonly align?: 'left' | 'center' | 'right'
   readonly stroke?: TextStroke

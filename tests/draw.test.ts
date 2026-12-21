@@ -191,6 +191,51 @@ test('text: shrinkToFit は maxWidth に収める。指定が無ければ縮め�
   assert.ok(free.width > 600, `縮めない ${free.width}`)
 })
 
+test('text: 断片・行・ノードの順に色を選び、断片内の改行も行を分ける', () => {
+  const render = (lines: Parameters<typeof text>[0]) => shoot(one({
+    width: 400, height: 240, fonts, background: gray,
+    render: () => text(lines, { font: 'Test', weight: 900, size: 60, lineHeight: 1.3, color: '#00ff00' }),
+  }), {}, 0, assets)
+  const plain = render(['AAA', { text: 'BBB', color: '#ff0000' }, 'CCC'])
+  const runs = render([
+    { runs: [{ text: 'AAA' }] },
+    { color: '#ff0000', runs: [{ text: 'BBB\n' }, { text: 'CCC', color: '#00ff00' }] },
+  ])
+  assert.deepEqual(runs.data, plain.data)
+  const mixed = render([{ color: '#ff0000', runs: [{ text: 'A' }, { text: 'BB', color: '#ffffff' }, { text: 'C' }] }])
+  const red = scan(mixed, isRed)
+  const white = scan(mixed, isWhite)
+  assert.ok(red.count > 500 && white.count > 500)
+  assert.ok(red.x0 < white.x0 && red.x1 > white.x1)
+})
+
+test('text: 色の境目でも単色と同じ位置・幅で描き、縮小後の字幅で色を切り替える', () => {
+  for (const align of ['left', 'center', 'right'] as const) {
+    for (const behind of [true, false]) {
+      const render = (lines: Parameters<typeof text>[0]) => shoot(one({
+        width: 600, height: 150, fonts, background: '#000000',
+        render: () => text(lines, {
+          font: 'Test', size: 100, weight: 900, align, x: 300, maxWidth: 250, shrinkToFit: true,
+          stroke: { width: 4, color: '#444444', behind }, shadow: { color: '#222222', y: 5 },
+        }),
+      }), {}, 0, assets)
+      const plain = render('WIIWWW')
+      const mixed = render([{ runs: [{ text: 'WII' }, { text: 'WWW', color: '#ff0000' }] }])
+      const ink = (r: number) => r > 128
+      const actual = scan(mixed, ink)
+      const expected = scan(plain, ink)
+      assert.equal(actual.x0, expected.x0)
+      assert.equal(actual.width, expected.width)
+      // Skia の単色とグラデーションで輪郭のアンチエイリアスに 1px の差が出る。
+      assert.ok(Math.abs(actual.y0 - expected.y0) <= 1 && Math.abs(actual.y1 - expected.y1) <= 1)
+      const white = scan(mixed, isWhite)
+      const red = scan(mixed, isRed)
+      assert.ok(white.count > 100 && red.count > 100 && white.x1 < red.x0)
+      assert.ok(red.width > 1.5 * white.width)
+    }
+  }
+})
+
 test('text: 影は縁取りの外形から落ちる', () => {
   const comp = one({
     width: 400,

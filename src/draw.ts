@@ -260,17 +260,55 @@ function fontString(n: TextNode, size: number): string {
   return `${n.weight ?? 400} ${size}px ${fam}`
 }
 
-type Line = { text: string; color: string }
+type Line = { text: string; color: string; changes?: { start: number; color: string }[] }
 
 function normalizeLines(n: TextNode): Line[] {
   const out: Line[] = []
   const base = n.color ?? '#ffffff'
   for (const l of n.lines) {
-    const t = typeof l === 'string' ? l : l.text
     const color = typeof l === 'string' ? base : (l.color ?? base)
-    for (const part of t.split('\n')) out.push({ text: part, color })
+    if (typeof l === 'string' || !('runs' in l)) {
+      const text = typeof l === 'string' ? l : l.text
+      for (const part of text.split('\n')) out.push({ text: part, color })
+      continue
+    }
+    let line: Line = { text: '', color }
+    for (const run of l.runs) {
+      const fill = run.color ?? color
+      for (const [i, part] of run.text.split('\n').entries()) {
+        if (i > 0) {
+          out.push(line)
+          line = { text: '', color }
+        }
+        if (!part) continue
+        if (!line.text) line.color = fill
+        else if (fill !== (line.changes?.at(-1)?.color ?? line.color)) {
+          line.changes ??= []
+          line.changes.push({ start: line.text.length, color: fill })
+        }
+        line.text += part
+      }
+    }
+    out.push(line)
   }
   return out
+}
+
+// 1 行を一度に塗り、字間・影・縁取りを単色の行と揃える。同じ位置に 2 色を置くと境目で混ざらない。
+function lineFill(ctx: Canvas2D, line: Line, x: number) {
+  if (!line.changes) return line.color
+  const width = ctx.measureText(line.text).width
+  if (!width) return line.color
+  const left = x - (ctx.textAlign === 'center' ? width / 2 : ctx.textAlign === 'right' ? width : 0)
+  const fill = ctx.createLinearGradient(left, 0, left + width, 0)
+  let color = line.color
+  for (const change of line.changes) {
+    const offset = Math.min(1, ctx.measureText(line.text.slice(0, change.start)).width / width)
+    fill.addColorStop(offset, color)
+    fill.addColorStop(offset, change.color)
+    color = change.color
+  }
+  return fill
 }
 
 /** 文字の大きさを `maxWidth` に収めるための倍率（1 以下）。 */
@@ -322,7 +360,7 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   }
   const fillPass = () => {
     lines.forEach((l, i) => {
-      ctx.fillStyle = l.color
+      ctx.fillStyle = lineFill(ctx, l, x)
       ctx.fillText(l.text, x, top + i * lineH)
     })
   }
