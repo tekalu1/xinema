@@ -28,6 +28,10 @@ All of these are plain props, so a `seq` child function can animate them per fra
 - `letterSpacing` (px, may be negative) on `text`: each grapheme is placed by hand, keeping kerning, so any font works and Safari needs no `ctx.letterSpacing`. It scales with `shrinkToFit` and works with runs, stroke, shadow and `visibleChars`.
 - `path.stroke.progress` (0–1): draws the line from its start to that fraction of its total length with `setLineDash`. Several subpaths count one after another. The length comes from `src/path-length.ts` (arcs and curves are flattened), because neither canvas exposes it.
 - `radialGradient(stops, { center?, radius?, inner? })` as a `rect` fill or a `path` fill/stroke. Values are fractions of the painted box; `radius` 1 is the half diagonal and `inner` defaults to 0. Text colors stay plain colors.
+- `scale`: accepts a number or `[sx, sy]` for non-uniform scaling around `origin`.
+- `TextNode.vertical`: stacks graphemes top-to-bottom (multiple lines right-to-left) and rotates dashes and brackets 90° clockwise; supports `align`, `letterSpacing`, `shrinkToFit`, `visibleChars`, `runs`, `stroke` and `shadow`.
+- `effect(props)` (`EffectNode`): full-canvas post-processing adjustment layer supporting `blur`, `bloom` (`bloomRadius`, 1/4-res blur + `screen`), `chroma` (`multiply` + `lighter`), `slices` (deterministic horizontal strips), `grain` (6 cached 1/2-res noise tiles at 24fps cadence with `overlay`), `vignette` (cached radial gradient), `flash` (`flashColor`) and `opacity`. Per-node `grain`, `glow` and `rgb` share the same `getImageData`-free Canvas2D path.
+- `CompositionConfig.fonts`: accepts a static array or `(props) => readonly FontSpec[]` so only fonts used by the props are loaded.
 
 `rect({ fill: radialGradient([[0, '#fff'], [1, '#f06']], { radius: 0.5 }), blend: 'screen', mask: text('MG', { font, size: 90 }) })`
 

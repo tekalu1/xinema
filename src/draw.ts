@@ -1,7 +1,7 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import type { DrawNode, EffectNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
 import { pathPieces } from './path-length.ts'
 import type { AssetStore } from './assets.ts'
 import { modelTimeAt, videoTimeAt } from './assets.ts'
@@ -119,12 +119,12 @@ function applyCommon(ctx: Canvas2D, c: Common, box: Box, anchor?: [number, numbe
   const [fx, fy] = c.origin ?? [0.5, 0.5]
   const ox = anchor ? anchor[0] : box.x + box.w * fx
   const oy = anchor ? anchor[1] : box.y + box.h * fy
-  const scale = c.scale ?? 1
+  const [sx, sy] = c.scale === undefined ? [1, 1] : typeof c.scale === 'number' ? [c.scale, c.scale] : c.scale
   const rotate = c.rotate ?? 0
-  if (scale !== 1 || rotate !== 0) {
+  if (sx !== 1 || sy !== 1 || rotate !== 0) {
     ctx.translate(ox, oy)
     if (rotate !== 0) ctx.rotate((rotate * Math.PI) / 180)
-    if (scale !== 1) ctx.scale(scale, scale)
+    if (sx !== 1 || sy !== 1) ctx.scale(sx, sy)
     ctx.translate(-ox, -oy)
   }
   if (c.opacity !== undefined) ctx.globalAlpha *= c.opacity
@@ -136,29 +136,288 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
 }
 
-// Reuse transparent layers per destination, including nested groups. Slot 0 holds the content, slot 1 the mask.
+// Reuse transparent layers per destination, including nested groups.
+// Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom.
 const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
+
+function createOffscreen(ctx: Canvas2D, width: number, height: number, willReadFrequently = false): CanvasRenderingContext2D {
+  const source = (ctx as unknown as CanvasRenderingContext2D).canvas
+  const canvas = source.ownerDocument
+    ? source.ownerDocument.createElement('canvas')
+    : new (source.constructor as new (w: number, h: number) => HTMLCanvasElement)(width, height)
+  if (source.ownerDocument) {
+    canvas.width = width
+    canvas.height = height
+  }
+  return (willReadFrequently ? canvas.getContext('2d', { willReadFrequently: true }) : canvas.getContext('2d'))!
+}
 
 function layerFor(ctx: Canvas2D, width: number, height: number, slot = 0) {
   const slots = layers.get(ctx) ?? []
   layers.set(ctx, slots)
   let layer = slots[slot]
   if (!layer || layer.canvas.width !== width || layer.canvas.height !== height) {
-    const source = (ctx as unknown as CanvasRenderingContext2D).canvas
-    const canvas = source.ownerDocument
-      ? source.ownerDocument.createElement('canvas')
-      : new (source.constructor as new (w: number, h: number) => HTMLCanvasElement)(width, height)
-    if (source.ownerDocument) {
-      canvas.width = width
-      canvas.height = height
-    }
-    layer = canvas.getContext('2d', { willReadFrequently: true })!
+    layer = createOffscreen(ctx, width, height)
     slots[slot] = layer
-  } else layer.clearRect(0, 0, width, height)
+  } else {
+    layer.globalCompositeOperation = 'source-over'
+    layer.globalAlpha = 1
+    layer.filter = 'none'
+    layer.clearRect(0, 0, width, height)
+  }
   return layer
 }
 
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const MAX_STATIC_CACHE = 4
+const grainCache = new WeakMap<object, Map<string, HTMLCanvasElement[]>>()
+const vignetteCache = new WeakMap<object, Map<string, HTMLCanvasElement>>()
+
+function cacheOwner(ctx: Canvas2D): object {
+  const source = (ctx as unknown as CanvasRenderingContext2D).canvas
+  return source.ownerDocument ?? source.constructor
+}
+
+function grainTilesFor(ctx: Canvas2D, width: number, height: number): HTMLCanvasElement[] {
+  const owner = cacheOwner(ctx)
+  let map = grainCache.get(owner)
+  if (!map) {
+    map = new Map()
+    grainCache.set(owner, map)
+  }
+  const tw = Math.max(1, Math.ceil(width / 2))
+  const th = Math.max(1, Math.ceil(height / 2))
+  const key = `${tw}x${th}`
+  const hit = map.get(key)
+  if (hit) return hit
+  if (map.size >= MAX_STATIC_CACHE) map.delete(map.keys().next().value as string)
+  const tiles: HTMLCanvasElement[] = []
+  for (let k = 0; k < 6; k++) {
+    const x = createOffscreen(ctx, tw, th, true)
+    const id = x.createImageData(tw, th)
+    const data = id.data
+    const r = mulberry32(1000 + k)
+    for (let i = 0; i < data.length; i += 4) {
+      const v = (r() * 255) | 0
+      data[i] = v
+      data[i + 1] = v
+      data[i + 2] = v
+      data[i + 3] = 255
+    }
+    x.putImageData(id, 0, 0)
+    tiles.push(x.canvas)
+  }
+  map.set(key, tiles)
+  return tiles
+}
+
+function vignetteFor(ctx: Canvas2D, width: number, height: number): HTMLCanvasElement {
+  const owner = cacheOwner(ctx)
+  let map = vignetteCache.get(owner)
+  if (!map) {
+    map = new Map()
+    vignetteCache.set(owner, map)
+  }
+  const key = `${width}x${height}`
+  const hit = map.get(key)
+  if (hit) return hit
+  if (map.size >= MAX_STATIC_CACHE) map.delete(map.keys().next().value as string)
+  const x = createOffscreen(ctx, width, height)
+  const halfDiag = Math.hypot(width, height) / 2
+  const g = x.createRadialGradient(width / 2, height / 2, halfDiag * 0.34, width / 2, height / 2, halfDiag * 1.03)
+  g.addColorStop(0, 'rgba(0,0,0,0)')
+  g.addColorStop(1, 'rgba(0,0,0,1)')
+  x.fillStyle = g
+  x.fillRect(0, 0, width, height)
+  map.set(key, x.canvas)
+  return x.canvas
+}
+
+function applyChroma(dest: CanvasRenderingContext2D, width: number, height: number, px: number, preserveAlpha: boolean) {
+  const shift = Math.min(width - 1, Math.round(Math.abs(px)))
+  if (shift < 1) return
+  const key = dest as unknown as Canvas2D
+  const src = layerFor(key, width, height, 2)
+  src.drawImage(dest.canvas, 0, 0)
+  const ch = layerFor(key, width, height, 3)
+  dest.save()
+  dest.globalAlpha = 1
+  dest.filter = 'none'
+  // Turn dest in place into the unshifted green channel (0, G, 0, 255).
+  if (preserveAlpha) {
+    dest.globalCompositeOperation = 'destination-over'
+    dest.fillStyle = '#000000'
+    dest.fillRect(0, 0, width, height)
+  }
+  dest.globalCompositeOperation = 'multiply'
+  dest.fillStyle = '#00ff00'
+  dest.fillRect(0, 0, width, height)
+  const channels: readonly [string, number][] = [['#ff0000', -shift], ['#0000ff', shift]]
+  for (const [color, dx] of channels) {
+    ch.globalCompositeOperation = 'source-over'
+    ch.fillStyle = '#000000'
+    ch.fillRect(0, 0, width, height)
+    ch.drawImage(src.canvas, dx, 0)
+    ch.globalCompositeOperation = 'multiply'
+    ch.fillStyle = color
+    ch.fillRect(0, 0, width, height)
+    dest.globalCompositeOperation = 'lighter'
+    dest.drawImage(ch.canvas, 0, 0)
+  }
+  ch.globalCompositeOperation = 'source-over'
+  if (preserveAlpha) {
+    dest.globalCompositeOperation = 'destination-in'
+    dest.drawImage(src.canvas, 0, 0)
+  }
+  dest.restore()
+}
+
+function applyGrain(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, tileIndex: number, preserveAlpha: boolean) {
+  const alpha = clamp01(amount)
+  if (alpha <= 0) return
+  const key = dest as unknown as Canvas2D
+  const tiles = grainTilesFor(key, width, height)
+  const tile = tiles[((tileIndex % tiles.length) + tiles.length) % tiles.length]!
+  dest.save()
+  dest.globalCompositeOperation = 'overlay'
+  dest.globalAlpha = alpha
+  dest.filter = 'none'
+  if (preserveAlpha) {
+    const aux = layerFor(key, width, height, 3)
+    aux.drawImage(tile, 0, 0, width, height)
+    aux.globalCompositeOperation = 'destination-in'
+    aux.drawImage(dest.canvas, 0, 0)
+    aux.globalCompositeOperation = 'source-over'
+    dest.drawImage(aux.canvas, 0, 0)
+  } else {
+    dest.drawImage(tile, 0, 0, width, height)
+  }
+  dest.restore()
+}
+
+function applyBloom(dest: CanvasRenderingContext2D, source: HTMLCanvasElement, width: number, height: number, amount: number, radius: number) {
+  const alpha = clamp01(amount)
+  if (alpha <= 0) return
+  const bw = Math.max(1, Math.round(width / 4))
+  const bh = Math.max(1, Math.round(height / 4))
+  const small = layerFor(dest as unknown as Canvas2D, bw, bh, 4)
+  small.save()
+  small.globalCompositeOperation = 'source-over'
+  small.filter = radius > 0 ? `blur(${radius}px)` : 'none'
+  small.drawImage(source, 0, 0, bw, bh)
+  small.restore()
+  dest.save()
+  dest.globalCompositeOperation = 'screen'
+  dest.globalAlpha *= alpha
+  dest.filter = 'none'
+  dest.drawImage(small.canvas, 0, 0, width, height)
+  dest.restore()
+}
+
+function applySlices(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, frame: number) {
+  const amt = clamp01(amount)
+  if (amt <= 0.001) return
+  const src = layerFor(dest as unknown as Canvas2D, width, height, 2)
+  src.drawImage(dest.canvas, 0, 0)
+  const r = mulberry32((frame + 1) * 7919)
+  dest.save()
+  dest.globalCompositeOperation = 'source-over'
+  dest.globalAlpha = 1
+  dest.filter = 'none'
+  for (let i = 0; i < 14; i++) {
+    const y = Math.floor(r() * height)
+    const rawH = Math.max(1, Math.floor((0.008 + r() * 0.083) * height))
+    const h = Math.min(rawH, height - y)
+    const dx = Math.round((r() - 0.5) * 2 * amt * width * 0.083)
+    const skip = r() < 0.45
+    if (i > 0 && skip) continue
+    if (h <= 0 || dx === 0) continue
+    dest.drawImage(src.canvas, 0, y, width, h, dx, y, width, h)
+  }
+  dest.restore()
+}
+
+function applyVignette(dest: CanvasRenderingContext2D, width: number, height: number, amount: number) {
+  const alpha = clamp01(amount)
+  if (alpha <= 0) return
+  const vig = vignetteFor(dest as unknown as Canvas2D, width, height)
+  dest.save()
+  dest.globalCompositeOperation = 'source-over'
+  dest.globalAlpha = alpha
+  dest.filter = 'none'
+  dest.drawImage(vig, 0, 0, width, height)
+  dest.restore()
+}
+
+function applyFlash(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, color = '#FFFFFF') {
+  const alpha = clamp01(amount)
+  if (alpha <= 0.001) return
+  dest.save()
+  dest.globalCompositeOperation = 'source-over'
+  dest.globalAlpha = alpha
+  dest.filter = 'none'
+  dest.fillStyle = color
+  dest.fillRect(0, 0, width, height)
+  dest.restore()
+}
+
+function applyBlur(dest: CanvasRenderingContext2D, width: number, height: number, radius: number) {
+  if (!(radius > 0)) return
+  const src = layerFor(dest as unknown as Canvas2D, width, height, 2)
+  src.drawImage(dest.canvas, 0, 0)
+  dest.save()
+  dest.globalCompositeOperation = 'source-over'
+  dest.globalAlpha = 1
+  dest.filter = `blur(${radius}px)`
+  dest.drawImage(src.canvas, 0, 0)
+  dest.restore()
+}
+
+function drawEffect(ctx: Canvas2D, node: EffectNode, env: Env): void {
+  const opacity = node.opacity === undefined ? 1 : clamp01(node.opacity)
+  if (opacity <= 0) return
+  const { blur = 0, bloom = 0, bloomRadius = 10, chroma = 0, slices = 0, grain = 0, vignette = 0, flash = 0, flashColor } = node
+  if (!(blur > 0) && !(bloom > 0) && !(Math.abs(chroma) >= 0.5) && !(slices > 0.001) && !(grain > 0) && !(vignette > 0) && !(flash > 0.001)) {
+    return
+  }
+  const { width, height, frame, fps } = env
+  const dest = ctx as unknown as CanvasRenderingContext2D
+  const target = opacity < 1 ? layerFor(ctx, width, height, 0) : dest
+  if (target !== dest) target.drawImage(dest.canvas, 0, 0)
+
+  if (blur > 0) applyBlur(target, width, height, blur)
+  if (bloom > 0) applyBloom(target, target.canvas, width, height, bloom, bloomRadius)
+  if (Math.abs(chroma) >= 0.5) applyChroma(target, width, height, chroma, false)
+  if (slices > 0.001) applySlices(target, width, height, slices, frame)
+  if (grain > 0) {
+    const tileIndex = Math.floor((frame * 24) / fps)
+    applyGrain(target, width, height, grain, tileIndex, false)
+  }
+  if (vignette > 0) applyVignette(target, width, height, vignette)
+  if (flash > 0.001) applyFlash(target, width, height, flash, flashColor)
+
+  if (target !== dest) {
+    dest.save()
+    dest.globalCompositeOperation = 'source-over'
+    dest.globalAlpha *= opacity
+    dest.filter = 'none'
+    dest.drawImage(target.canvas, 0, 0)
+    dest.restore()
+  }
+}
+
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
+  if (node.type === 'effect') return drawEffect(ctx, node, env)
   const { blur = 0, rgb = 0, grain = 0, glow = 0, blend, mask } = node
   if (!blur && !rgb && !grain && !glow && !blend && !mask) return drawContent(ctx, node, env)
 
@@ -174,40 +433,15 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
     layer.drawImage(stencil.canvas, 0, 0)
     layer.restore()
   }
-  if (rgb || grain) {
-    const pixels = layer.getImageData(0, 0, width, height)
-    const data = pixels.data
-    const shift = Math.min(width - 1, Math.round(Math.abs(rgb)))
-    let seed = frame + 1
-    for (let y = 0; y < height; y++) {
-      const start = y * width * 4
-      // Read red ahead, blue behind (reverse traversal), before overwriting either.
-      for (let x = 0; x < width && shift; x++) {
-        const i = start + x * 4
-        const j = start + (width - 1 - x) * 4 + 2
-        const delta = Math.min(shift, width - 1 - x) * 4
-        data[i] = data[i + delta]!
-        data[j] = data[j - delta]!
-      }
-      for (let i = start; grain && i < start + width * 4; i += 4) {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-        const noise = (seed / 0x100000000 - 0.5) * grain * 2
-        for (let c = i; c < i + 3; c++) data[c] = data[c]! + noise
-      }
-    }
-    layer.putImageData(pixels, 0, 0)
-  }
+  if (rgb) applyChroma(layer, width, height, rgb, true)
+  if (grain > 0) applyGrain(layer, width, height, grain / 100, frame, true)
   const dest = ctx as unknown as CanvasRenderingContext2D
   dest.save()
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
   if (blur > 0) dest.filter = `blur(${blur}px)`
   dest.drawImage(layer.canvas, 0, 0)
-  if (glow > 0) {
-    dest.globalCompositeOperation = 'screen'
-    dest.globalAlpha *= Math.min(1, glow / 100)
-    dest.filter = `blur(${blur + glow / 2}px)`
-    dest.drawImage(layer.canvas, 0, 0)
-  }
+  dest.filter = 'none'
+  if (glow > 0) applyBloom(dest, layer.canvas, width, height, glow / 100, (blur + glow / 2) / 4)
   dest.restore()
 }
 
@@ -436,6 +670,117 @@ export function shrinkFactor(widths: readonly number[], maxWidth: number): numbe
 
 const segmenter = new Intl.Segmenter()
 const graphemes = (text: string): string[] => Array.from(segmenter.segment(text), part => part.segment)
+const VERTICAL_ROTATE = new Set('ー―—–-−～~〜…‥＝=（）()「」『』【】〔〕［］[]｛｝{}〈〉《》＜＞<>≪≫')
+const VERTICAL_PUNCT = new Set('、。')
+
+function charColors(line: Line, chars: readonly string[]): string[] {
+  if (!line.changes) return chars.map(() => line.color)
+  const out: string[] = []
+  let color = line.color
+  let ci = 0
+  let pos = 0
+  for (const ch of chars) {
+    while (ci < line.changes.length && line.changes[ci]!.start <= pos) {
+      color = line.changes[ci]!.color
+      ci++
+    }
+    out.push(color)
+    pos += ch.length
+  }
+  return out
+}
+
+function drawVerticalText(ctx: Canvas2D, n: TextNode, lines: readonly Line[], x: number, y: number, align: 'left' | 'center' | 'right') {
+  let size = n.size
+  const spacing0 = n.letterSpacing ?? 0
+  let spacing = spacing0
+  const allChars = lines.map((l) => graphemes(l.text))
+  const colLen = (count: number, sz: number, sp: number) => (count === 0 ? 0 : count * sz + (count - 1) * sp)
+  if (n.shrinkToFit && n.maxWidth !== undefined) {
+    const k = shrinkFactor(allChars.map((c) => colLen(c.length, size, spacing0)), n.maxWidth)
+    if (k < 1) {
+      size = n.size * k
+      spacing = spacing0 * k
+    }
+  }
+  ctx.font = fontString(n, size)
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+
+  const colStep = size * (n.lineHeight ?? 1.05)
+  const rightmostX = x + ((lines.length - 1) * colStep) / 2
+  const charStep = size + spacing
+
+  let remaining = n.visibleChars ?? Infinity
+  const cols = lines.map((line, i) => {
+    const chars = allChars[i]!
+    const count = remaining === Infinity ? chars.length : Math.max(0, Math.min(chars.length, remaining))
+    if (remaining !== Infinity) remaining -= chars.length
+    const len = colLen(chars.length, size, spacing)
+    const startY = align === 'center' ? y - len / 2 + size / 2 : align === 'right' ? y - len + size / 2 : y + size / 2
+    return {
+      colX: rightmostX - i * colStep,
+      startY,
+      chars: chars.slice(0, count),
+      colors: charColors(line, chars).slice(0, count),
+    }
+  })
+
+  const stroke = n.stroke
+  const behind = stroke?.behind ?? true
+  const shadow = n.shadow
+  const setShadow = (on: boolean) => {
+    ctx.shadowColor = on && shadow ? shadow.color : 'transparent'
+    ctx.shadowBlur = on && shadow ? (shadow.blur ?? 0) : 0
+    ctx.shadowOffsetX = on && shadow ? (shadow.x ?? 0) : 0
+    ctx.shadowOffsetY = on && shadow ? (shadow.y ?? 0) : 0
+  }
+  const drawGlyph = (op: 'fillText' | 'strokeText', ch: string, gx: number, gy: number) => {
+    if (VERTICAL_ROTATE.has(ch)) {
+      ctx.save()
+      ctx.translate(gx, gy)
+      ctx.rotate(Math.PI / 2)
+      ctx[op](ch, 0, 0)
+      ctx.restore()
+    } else if (VERTICAL_PUNCT.has(ch)) {
+      ctx[op](ch, gx + size * 0.25, gy - size * 0.25)
+    } else {
+      ctx[op](ch, gx, gy)
+    }
+  }
+  const strokePass = () => {
+    if (!stroke) return
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = stroke.width
+    ctx.strokeStyle = stroke.color
+    for (const col of cols) {
+      col.chars.forEach((ch, j) => drawGlyph('strokeText', ch, col.colX, col.startY + j * charStep))
+    }
+  }
+  const fillPass = () => {
+    for (const col of cols) {
+      col.chars.forEach((ch, j) => {
+        ctx.fillStyle = col.colors[j]!
+        drawGlyph('fillText', ch, col.colX, col.startY + j * charStep)
+      })
+    }
+  }
+
+  if (stroke && behind) {
+    setShadow(true)
+    strokePass()
+    setShadow(false)
+    fillPass()
+  } else if (stroke) {
+    setShadow(true)
+    fillPass()
+    setShadow(false)
+    strokePass()
+  } else {
+    setShadow(true)
+    fillPass()
+  }
+}
 
 /** 1 行の幅。字間があれば、字の間（字数 - 1 か所）に足す。 */
 function lineWidth(ctx: Canvas2D, text: string, spacing: number): number {
@@ -472,6 +817,12 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   ctx.save()
   // 拡大・回転の中心は置いた位置
   applyCommon(ctx, n, { x, y, w: 0, h: 0 }, [x, y])
+
+  if (n.vertical) {
+    drawVerticalText(ctx, n, lines, x, y, align)
+    ctx.restore()
+    return
+  }
 
   let size = n.size
   const spacing0 = n.letterSpacing ?? 0

@@ -1,7 +1,7 @@
 // 段階読み込み: 今見ているコマに近い素材から読み、そのコマに要るものがそろったら描けるようにする（ブラウザーのプレビュー用）。
 // 残りは同時数を絞って後ろで読み、読み終わるたびに知らせる。3D モデルは今までどおり必要なコマで読む（数に入れない）。
 import type { Composition, FontSpec } from './composition.ts'
-import { compositionMeta } from './composition.ts'
+import { compositionFonts, compositionMeta } from './composition.ts'
 import type { AssetFailure, AssetStore, ModelStore, Platform } from './assets.ts'
 import { collectAssetSources, createModelStore } from './assets.ts'
 import type { AssetSourceUsage } from './assets.ts'
@@ -213,7 +213,7 @@ export function loadAssetsProgressively<P>(
         }
       }
       const jobs: Job[] = []
-      for (const font of comp.fonts ?? []) jobs.push({ kind: 'font', src: font.src, font })
+      for (const font of compositionFonts(comp, props)) jobs.push({ kind: 'font', src: font.src, font })
       for (const src of usage.images) jobs.push({ kind: 'image', src })
       for (const src of usage.videos) jobs.push({ kind: 'video', src })
       total = jobs.length
