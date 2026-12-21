@@ -109,6 +109,7 @@ test(
       disposed?: string[]
     }>(chrome as string, {
       page: PAGE,
+      softwareWebGL: true,
       files: {
         '/bundle.js': { type: 'text/javascript; charset=utf-8', body: bundle },
         '/model.glb': { type: 'model/gltf-binary', body: Buffer.from(glb) },

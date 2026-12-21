@@ -35,7 +35,7 @@ export type Served = { type: string; body: string | Buffer }
 /** ページを開いて、ページが `/result` に POST した JSON を返す。終わったら Chrome・サーバー・一時フォルダーを片づける。 */
 export async function runInChrome<T>(
   chrome: string,
-  opts: { page: string; path?: string; files?: Record<string, Served>; timeoutMs?: number },
+  opts: { page: string; path?: string; files?: Record<string, Served>; timeoutMs?: number; softwareWebGL?: boolean },
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), 'xinema-chrome-'))
   let resolveResult!: (v: T) => void
@@ -97,6 +97,8 @@ export async function runInChrome<T>(
     [
       '--headless=new',
       '--disable-gpu',
+      // GPU のない Linux では Chrome 159 以降、WebGL のソフトウェア描画は明示的に許可する。
+      ...(opts.softwareWebGL ? ['--enable-unsafe-swiftshader'] : []),
       '--no-sandbox',
       '--no-first-run',
       '--no-default-browser-check',
