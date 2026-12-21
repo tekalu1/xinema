@@ -10,6 +10,11 @@ export type Paint = string | LinearGradient
 
 /** どの描くものにも付けられる、見た目の共通の指定。 */
 export type Common = {
+  /** Blur radius and horizontal red/blue displacement in pixels. Grain and glow: 0–100. */
+  blur?: number
+  rgb?: number
+  grain?: number
+  glow?: number
   /** 0〜1。入れ子では掛け合わさる。既定 1。 */
   opacity?: number
   /** 原点を中心にした拡大。既定 1。 */
@@ -68,6 +73,8 @@ export type TextStroke = {
 export type TextShadow = { readonly x?: number; readonly y?: number; readonly blur?: number; readonly color: string }
 
 export type TextNode = {
+  /** Reveal this many graphemes across lines without shifting the layout. */
+  readonly visibleChars?: number
   readonly type: 'text'
   /** 文字列、または行ごとの配列（行ごと・行内で色を変えられる）。文字列の中の改行も行を分ける。 */
   readonly lines: readonly TextLine[]

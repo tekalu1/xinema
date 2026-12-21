@@ -26,6 +26,23 @@ before(async () => {
   assets = loaded
 })
 
+test('per-frame filters and stable text reveal', () => {
+  const shot = (fx: Parameters<typeof group>[1], frame = 0) => shoot(one({
+    width: 100, height: 60, render: () => group([rect({ width: 50, fill: gray })], fx),
+  }), {}, frame)
+  assert.ok(shot({ blur: 4 }).px(52, 20)[0] > 0)
+  assert.deepEqual(shot({ rgb: 4 }).px(48, 20), [0, 128, 128, 255])
+  assert.ok(shot({ glow: 50 }).px(20, 20)[0] > 128)
+  assert.deepEqual(shot({ grain: 30 }).data, shot({ grain: 30 }).data)
+  assert.notDeepEqual(shot({ grain: 30 }).data, shot({ grain: 30 }, 1).data)
+  const reveal = (visibleChars: number) => shoot(one({
+    width: 100, height: 60, fonts, render: () => text('AA', { font: 'Test', size: 30, visibleChars }),
+  }), {}, 0, assets)
+  assert.equal(scan(reveal(0), isWhite).count, 0)
+  assert.ok(scan(reveal(1), isWhite).count > 0)
+  assert.equal(scan(reveal(1), isWhite).x0, scan(reveal(2), isWhite).x0)
+})
+
 test('fitRect: cover / contain / fill', () => {
   const box = { x: 0, y: 0, w: 100, h: 100 }
   // 横長 200×100 の素材
