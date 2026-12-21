@@ -1,7 +1,8 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import type { DrawNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import { pathPieces } from './path-length.ts'
 import type { AssetStore } from './assets.ts'
 import { modelTimeAt, videoTimeAt } from './assets.ts'
 
@@ -27,6 +28,9 @@ export interface Canvas2D {
   measureText(text: string): { width: number }
   drawImage(image: never, dx: number, dy: number, dw: number, dh: number): void
   createLinearGradient(x0: number, y0: number, x1: number, y1: number): { addColorStop(offset: number, color: string): void }
+  createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number, r1: number): { addColorStop(offset: number, color: string): void }
+  setLineDash(segments: number[]): void
+  lineDashOffset: number
   globalAlpha: number
   fillStyle: unknown
   strokeStyle: unknown
@@ -70,12 +74,26 @@ export function gradientLine(angleDeg: number, box: Box): [number, number, numbe
 
 function paintOf(ctx: Canvas2D, paint: Paint, box: Box): unknown {
   if (typeof paint === 'string') return paint
-  return gradientOf(ctx, paint, box)
+  return paint.type === 'radial' ? radialOf(ctx, paint, box) : gradientOf(ctx, paint, box)
 }
 
 function gradientOf(ctx: Canvas2D, g: LinearGradient, box: Box) {
   const [x0, y0, x1, y1] = gradientLine(g.angle, box)
   const grad = ctx.createLinearGradient(x0, y0, x1, y1)
+  for (const [offset, color] of g.stops) grad.addColorStop(offset, color)
+  return grad
+}
+
+/** 放射のグラデーションの円（中心と、内側・外側の半径）。半径は枠の半対角線を 1 とする。 */
+function radialCircle(g: RadialGradient, box: Box): { cx: number; cy: number; r0: number; r1: number } {
+  const [fx, fy] = g.center ?? [0.5, 0.5]
+  const unit = Math.hypot(box.w, box.h) / 2
+  return { cx: box.x + box.w * fx, cy: box.y + box.h * fy, r0: Math.max(0, g.inner ?? 0) * unit, r1: Math.max(0, g.radius ?? 1) * unit }
+}
+
+function radialOf(ctx: Canvas2D, g: RadialGradient, box: Box) {
+  const { cx, cy, r0, r1 } = radialCircle(g, box)
+  const grad = ctx.createRadialGradient(cx, cy, r0, cx, cy, r1)
   for (const [offset, color] of g.stops) grad.addColorStop(offset, color)
   return grad
 }
@@ -118,11 +136,13 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
 }
 
-// Reuse a transparent layer per destination, including nested groups.
-const layers = new WeakMap<Canvas2D, CanvasRenderingContext2D>()
+// Reuse transparent layers per destination, including nested groups. Slot 0 holds the content, slot 1 the mask.
+const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
 
-function layerFor(ctx: Canvas2D, width: number, height: number) {
-  let layer = layers.get(ctx)
+function layerFor(ctx: Canvas2D, width: number, height: number, slot = 0) {
+  const slots = layers.get(ctx) ?? []
+  layers.set(ctx, slots)
+  let layer = slots[slot]
   if (!layer || layer.canvas.width !== width || layer.canvas.height !== height) {
     const source = (ctx as unknown as CanvasRenderingContext2D).canvas
     const canvas = source.ownerDocument
@@ -133,18 +153,27 @@ function layerFor(ctx: Canvas2D, width: number, height: number) {
       canvas.height = height
     }
     layer = canvas.getContext('2d', { willReadFrequently: true })!
-    layers.set(ctx, layer)
+    slots[slot] = layer
   } else layer.clearRect(0, 0, width, height)
   return layer
 }
 
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
-  const { blur = 0, rgb = 0, grain = 0, glow = 0 } = node
-  if (!blur && !rgb && !grain && !glow) return drawContent(ctx, node, env)
+  const { blur = 0, rgb = 0, grain = 0, glow = 0, blend, mask } = node
+  if (!blur && !rgb && !grain && !glow && !blend && !mask) return drawContent(ctx, node, env)
 
   const { width, height, frame } = env
   const layer = layerFor(ctx, width, height)
   drawContent(layer as unknown as Canvas2D, node, env)
+  if (mask) {
+    // Draw the mask on its own layer, then keep (or, inverted, remove) the content where the mask has alpha.
+    const stencil = layerFor(ctx, width, height, 1)
+    drawNode(stencil as unknown as Canvas2D, mask, env)
+    layer.save()
+    layer.globalCompositeOperation = node.maskInvert ? 'destination-out' : 'destination-in'
+    layer.drawImage(stencil.canvas, 0, 0)
+    layer.restore()
+  }
   if (rgb || grain) {
     const pixels = layer.getImageData(0, 0, width, height)
     const data = pixels.data
@@ -170,6 +199,7 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   }
   const dest = ctx as unknown as CanvasRenderingContext2D
   dest.save()
+  if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
   if (blur > 0) dest.filter = `blur(${blur}px)`
   dest.drawImage(layer.canvas, 0, 0)
   if (glow > 0) {
@@ -234,10 +264,31 @@ function drawPath(ctx: Canvas2D, n: PathNode, env: Env) {
   if (n.stroke) {
     ctx.lineJoin = 'round'
     ctx.lineWidth = n.stroke.width
-    ctx.strokeStyle = n.stroke.color
-    ctx.stroke(shape)
+    ctx.strokeStyle = paintOf(ctx, n.stroke.color, { x: 0, y: 0, w: box.w, h: box.h })
+    const progress = n.stroke.progress
+    if (progress === undefined || progress >= 1) ctx.stroke(shape)
+    else strokeProgress(ctx, n.d, progress)
   }
   ctx.restore()
+}
+
+/** path の線を、始点から全体の長さの `progress`（0〜1）まで描く。複数の線は続けて数え、1 本ずつ破線で切る。 */
+function strokeProgress(ctx: Canvas2D, d: string, progress: number) {
+  if (!(progress > 0)) return
+  const pieces = pathPieces(d)
+  let remaining = progress * pieces.reduce((sum, p) => sum + p.length, 0)
+  for (const piece of pieces) {
+    if (remaining <= 0) break
+    if (remaining >= piece.length) {
+      ctx.stroke(pathOf(piece.d))
+    } else {
+      ctx.setLineDash([remaining, piece.length + 1])
+      ctx.lineDashOffset = 0
+      ctx.stroke(pathOf(piece.d))
+      ctx.setLineDash([])
+    }
+    remaining -= piece.length
+  }
 }
 
 function drawRect(ctx: Canvas2D, n: RectNode, env: Env) {
@@ -358,15 +409,18 @@ function normalizeLines(n: TextNode): Line[] {
 }
 
 // 1 行を一度に塗り、字間・影・縁取りを単色の行と揃える。同じ位置に 2 色を置くと境目で混ざらない。
-function lineFill(ctx: Canvas2D, line: Line, x: number) {
+function lineFill(ctx: Canvas2D, line: Line, x: number, spacing: number) {
   if (!line.changes) return line.color
-  const width = ctx.measureText(line.text).width
+  const width = lineWidth(ctx, line.text, spacing)
   if (!width) return line.color
   const left = x - (ctx.textAlign === 'center' ? width / 2 : ctx.textAlign === 'right' ? width : 0)
   const fill = ctx.createLinearGradient(left, 0, left + width, 0)
   let color = line.color
   for (const change of line.changes) {
-    const offset = Math.min(1, ctx.measureText(line.text.slice(0, change.start)).width / width)
+    const before = line.text.slice(0, change.start)
+    // 色が変わるのは、前の字と次の字の間（字間の真ん中）。
+    const reach = ctx.measureText(before).width + (spacing ? graphemes(before).length * spacing - spacing / 2 : 0)
+    const offset = Math.max(0, Math.min(1, reach / width))
     fill.addColorStop(offset, color)
     fill.addColorStop(offset, change.color)
     color = change.color
@@ -381,6 +435,32 @@ export function shrinkFactor(widths: readonly number[], maxWidth: number): numbe
 }
 
 const segmenter = new Intl.Segmenter()
+const graphemes = (text: string): string[] => Array.from(segmenter.segment(text), part => part.segment)
+
+/** 1 行の幅。字間があれば、字の間（字数 - 1 か所）に足す。 */
+function lineWidth(ctx: Canvas2D, text: string, spacing: number): number {
+  const width = ctx.measureText(text).width
+  return spacing ? width + Math.max(0, graphemes(text).length - 1) * spacing : width
+}
+
+/**
+ * 1 行を描く。字間があれば 1 字ずつ置く（canvas の `letterSpacing` は Safari に無いので使わない）。
+ * 字の位置は「ここまでの文字列の幅」の差で出すので、字のペアのカーニングは残る。
+ */
+function paintLine(ctx: Canvas2D, op: 'fillText' | 'strokeText', text: string, x: number, y: number, spacing: number) {
+  if (!spacing || !text) return ctx[op](text, x, y)
+  const align = ctx.textAlign
+  const width = lineWidth(ctx, text, spacing)
+  const left = x - (align === 'center' ? width / 2 : align === 'right' || align === 'end' ? width : 0)
+  ctx.textAlign = 'left'
+  let before = ''
+  for (const [i, g] of graphemes(text).entries()) {
+    const offset = before ? ctx.measureText(before + g).width - ctx.measureText(g).width : 0
+    ctx[op](g, left + offset + i * spacing, y)
+    before += g
+  }
+  ctx.textAlign = align
+}
 
 function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   const lines = normalizeLines(n)
@@ -394,11 +474,14 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   applyCommon(ctx, n, { x, y, w: 0, h: 0 }, [x, y])
 
   let size = n.size
+  const spacing0 = n.letterSpacing ?? 0
+  let spacing = spacing0
   ctx.font = fontString(n, size)
   if (n.shrinkToFit && n.maxWidth !== undefined) {
-    const k = shrinkFactor(lines.map((l) => ctx.measureText(l.text).width), n.maxWidth)
+    const k = shrinkFactor(lines.map((l) => lineWidth(ctx, l.text, spacing0)), n.maxWidth)
     if (k < 1) {
       size = n.size * k
+      spacing = spacing0 * k
       ctx.font = fontString(n, size)
     }
   }
@@ -410,10 +493,10 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   let remaining = n.visibleChars ?? Infinity
   const visible = lines.map((line) => {
     if (remaining === Infinity) return { x, text: line.text }
-    const chars = Array.from(segmenter.segment(line.text), part => part.segment)
+    const chars = graphemes(line.text)
     const text = chars.slice(0, Math.max(0, remaining)).join('')
     remaining -= chars.length
-    const hidden = ctx.measureText(line.text).width - ctx.measureText(text).width
+    const hidden = lineWidth(ctx, line.text, spacing) - lineWidth(ctx, text, spacing)
     return { text, x: x - hidden * (align === 'center' ? 0.5 : align === 'right' ? 1 : 0) }
   })
   const stroke = n.stroke
@@ -430,12 +513,12 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
     ctx.lineJoin = 'round'
     ctx.lineWidth = stroke.width
     ctx.strokeStyle = stroke.color
-    visible.forEach((l, i) => ctx.strokeText(l.text, l.x, top + i * lineH))
+    visible.forEach((l, i) => paintLine(ctx, 'strokeText', l.text, l.x, top + i * lineH, spacing))
   }
   const fillPass = () => {
     lines.forEach((l, i) => {
-      ctx.fillStyle = lineFill(ctx, l, x)
-      ctx.fillText(visible[i]!.text, visible[i]!.x, top + i * lineH)
+      ctx.fillStyle = lineFill(ctx, l, x, spacing)
+      paintLine(ctx, 'fillText', visible[i]!.text, visible[i]!.x, top + i * lineH, spacing)
     })
   }
 

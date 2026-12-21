@@ -147,6 +147,7 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
   let sliceStart = performance.now()
   let exact = true
   function* walk(node: Node, lo: number, hi: number, base: number): Generator<void> {
+    if ('mask' in node && node.mask) yield* walk(node.mask, lo, hi, base)
     switch (node.type) {
       case 'image':
         images.add(node.src)
