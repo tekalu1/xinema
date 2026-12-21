@@ -24,6 +24,7 @@ export function makeScene(fontSrc: string) {
         seq(total, (f) =>
           image(p.bg, {
             fit: 'cover',
+            ...(f === 160 ? { blur: 4, rgb: 6, grain: 8, glow: 15 } : {}),
             origin: [0.5, 0.48],
             scale:
               f >= total - PUNCH
@@ -36,6 +37,7 @@ export function makeScene(fontSrc: string) {
             seq(b.frames, (f) =>
               text(b.lines, {
                 font: 'Caption',
+                ...(f === 10 ? { visibleChars: 4 } : {}),
                 size: 72,
                 weight: 900,
                 lineHeight: 1.05,

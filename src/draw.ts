@@ -118,7 +118,70 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
 }
 
+// Reuse a transparent layer per destination, including nested groups.
+const layers = new WeakMap<Canvas2D, CanvasRenderingContext2D>()
+
+function layerFor(ctx: Canvas2D, width: number, height: number) {
+  let layer = layers.get(ctx)
+  if (!layer || layer.canvas.width !== width || layer.canvas.height !== height) {
+    const source = (ctx as unknown as CanvasRenderingContext2D).canvas
+    const canvas = source.ownerDocument
+      ? source.ownerDocument.createElement('canvas')
+      : new (source.constructor as new (w: number, h: number) => HTMLCanvasElement)(width, height)
+    if (source.ownerDocument) {
+      canvas.width = width
+      canvas.height = height
+    }
+    layer = canvas.getContext('2d', { willReadFrequently: true })!
+    layers.set(ctx, layer)
+  } else layer.clearRect(0, 0, width, height)
+  return layer
+}
+
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
+  const { blur = 0, rgb = 0, grain = 0, glow = 0 } = node
+  if (!blur && !rgb && !grain && !glow) return drawContent(ctx, node, env)
+
+  const { width, height, frame } = env
+  const layer = layerFor(ctx, width, height)
+  drawContent(layer as unknown as Canvas2D, node, env)
+  if (rgb || grain) {
+    const pixels = layer.getImageData(0, 0, width, height)
+    const data = pixels.data
+    const shift = Math.min(width - 1, Math.round(Math.abs(rgb)))
+    let seed = frame + 1
+    for (let y = 0; y < height; y++) {
+      const start = y * width * 4
+      // Read red ahead, blue behind (reverse traversal), before overwriting either.
+      for (let x = 0; x < width && shift; x++) {
+        const i = start + x * 4
+        const j = start + (width - 1 - x) * 4 + 2
+        const delta = Math.min(shift, width - 1 - x) * 4
+        data[i] = data[i + delta]!
+        data[j] = data[j - delta]!
+      }
+      for (let i = start; grain && i < start + width * 4; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        const noise = (seed / 0x100000000 - 0.5) * grain * 2
+        for (let c = i; c < i + 3; c++) data[c] = data[c]! + noise
+      }
+    }
+    layer.putImageData(pixels, 0, 0)
+  }
+  const dest = ctx as unknown as CanvasRenderingContext2D
+  dest.save()
+  if (blur > 0) dest.filter = `blur(${blur}px)`
+  dest.drawImage(layer.canvas, 0, 0)
+  if (glow > 0) {
+    dest.globalCompositeOperation = 'screen'
+    dest.globalAlpha *= Math.min(1, glow / 100)
+    dest.filter = `blur(${blur + glow / 2}px)`
+    dest.drawImage(layer.canvas, 0, 0)
+  }
+  dest.restore()
+}
+
+function drawContent(ctx: Canvas2D, node: DrawNode, env: Env): void {
   switch (node.type) {
     case 'group': {
       ctx.save()
@@ -317,6 +380,8 @@ export function shrinkFactor(widths: readonly number[], maxWidth: number): numbe
   return widest > maxWidth && widest > 0 ? maxWidth / widest : 1
 }
 
+const segmenter = new Intl.Segmenter()
+
 function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   const lines = normalizeLines(n)
   if (lines.length === 0) return
@@ -342,6 +407,15 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   ctx.textAlign = align
   ctx.textBaseline = 'middle'
 
+  let remaining = n.visibleChars ?? Infinity
+  const visible = lines.map((line) => {
+    if (remaining === Infinity) return { x, text: line.text }
+    const chars = Array.from(segmenter.segment(line.text), part => part.segment)
+    const text = chars.slice(0, Math.max(0, remaining)).join('')
+    remaining -= chars.length
+    const hidden = ctx.measureText(line.text).width - ctx.measureText(text).width
+    return { text, x: x - hidden * (align === 'center' ? 0.5 : align === 'right' ? 1 : 0) }
+  })
   const stroke = n.stroke
   const behind = stroke?.behind ?? true
   const shadow = n.shadow
@@ -356,12 +430,12 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
     ctx.lineJoin = 'round'
     ctx.lineWidth = stroke.width
     ctx.strokeStyle = stroke.color
-    lines.forEach((l, i) => ctx.strokeText(l.text, x, top + i * lineH))
+    visible.forEach((l, i) => ctx.strokeText(l.text, l.x, top + i * lineH))
   }
   const fillPass = () => {
     lines.forEach((l, i) => {
       ctx.fillStyle = lineFill(ctx, l, x)
-      ctx.fillText(l.text, x, top + i * lineH)
+      ctx.fillText(visible[i]!.text, visible[i]!.x, top + i * lineH)
     })
   }
 
