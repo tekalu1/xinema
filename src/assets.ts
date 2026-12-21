@@ -129,13 +129,29 @@ function mergeIntervals(map: Map<string, AssetInterval[]>): Map<string, AssetInt
   return out
 }
 
+export type CollectAssetSourcesOptions = {
+  /**
+   * 関数子を持つ `seq` の調べ方。
+   * - `'exact'`（既定・書き出し用）: 全コマを調べて漏れなく集める。
+   * - `'sample'`（試写用）: 各 `seq` の先頭・末尾と `focusFrame` だけを調べ、全コマを解決しない。
+   */
+  mode?: 'exact' | 'sample'
+  /** `'sample'` のとき、このコマで見える素材も確実に集める。 */
+  focusFrame?: number
+}
+
 /**
  * 場面が使う画像・動画・3D モデルを集める。`render` は 1 回だけ呼び、時間の区間（`seq`）は
  * 「見える範囲のコマ」を持って木をたどる。3D は読み込みの窓を決めるため、見える区間も返す。
  * 長いときは途中で何度かホストへ返す（描画や入力が止まらない）。
  */
-export async function collectAssetSources<P>(comp: Composition<P>, props: P): Promise<AssetSourceUsage> {
+export async function collectAssetSources<P>(
+  comp: Composition<P>,
+  props: P,
+  options: CollectAssetSourcesOptions = {},
+): Promise<AssetSourceUsage> {
   const { durationInFrames } = compositionMeta(comp, props)
+  const mode = options.mode ?? 'exact'
   const images = new Set<string>()
   const videos = new Set<string>()
   const models = new Map<string, AssetInterval[]>()
@@ -167,16 +183,28 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
         for (const item of node.items) yield* walk(item, lo, hi, base)
         return
       case 'seq': {
-        if (!Number.isInteger(node.from) || !Number.isInteger(node.duration)) {
+        const integer = Number.isInteger(node.from) && Number.isInteger(node.duration)
+        if (!integer && mode === 'exact') {
           exact = false
           return
         }
-        const start = Math.max(lo, node.from)
-        const end = Math.min(hi, node.from + node.duration)
+        const start = Math.max(lo, integer ? node.from : Math.floor(node.from))
+        const end = Math.min(hi, integer ? node.from + node.duration : Math.ceil(node.from + node.duration))
         if (start >= end) return
         const child = node.child
         if (typeof child !== 'function') {
           yield* walk(child, start - node.from, end - node.from, base + node.from)
+          return
+        }
+        if (mode === 'sample') {
+          if (performance.now() - sliceStart > SCAN_SLICE_MS) yield
+          const firstLocal = start - node.from
+          const lastLocal = end - 1 - node.from
+          yield* walk(child(firstLocal), firstLocal, end - node.from, base + node.from)
+          if (lastLocal > firstLocal) {
+            if (performance.now() - sliceStart > SCAN_SLICE_MS) yield
+            yield* walk(child(lastLocal), firstLocal, end - node.from, base + node.from)
+          }
           return
         }
         for (let f = start; f < end; f++) {
@@ -198,6 +226,19 @@ export async function collectAssetSources<P>(comp: Composition<P>, props: P): Pr
       sliceStart = performance.now()
     }
     if (!exact) break
+  }
+  if (mode === 'sample' && options.focusFrame !== undefined) {
+    const f = Math.min(durationInFrames - 1, Math.max(0, Math.floor(options.focusFrame)))
+    const nodes = resolveNodes(roots, f)
+    for (const src of collectImageSources(nodes)) {
+      images.add(src)
+      addInterval(imageIntervals, src, f, f)
+    }
+    for (const src of collectVideoSources(nodes)) {
+      videos.add(src)
+      addInterval(videoIntervals, src, f, f)
+    }
+    for (const src of collectModelSources(nodes)) addInterval(models, src, f, f)
   }
   if (!exact) {
     images.clear()
@@ -271,6 +312,7 @@ export function createModelStore(
 
   const prepareModel = async (src: string, frame: number): Promise<ModelSource | undefined> => {
     if (!platform.loadModel || failedModels.has(src) || disposed) return undefined
+    if (!models.has(src)) models.set(src, [{ first: frame, last: frame }])
     pruneModels(frame)
     const loaded = modelMap.get(src)
     if (loaded) return loaded

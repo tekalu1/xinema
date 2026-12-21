@@ -220,6 +220,7 @@ export function createPlayer<P>(
       signal: controller.signal,
       ...(options.preload?.concurrency !== undefined && { concurrency: options.preload.concurrency }),
       frame,
+      onUsage: (u) => scope.retain(u.images, u.videos),
     })
     let disposed: Promise<void> | undefined
     return {
@@ -265,30 +266,33 @@ export function createPlayer<P>(
   session = initial
   assets = initial.loader
   watch(initial)
-  const initialAudio = loadAudio(props, initial.controller.signal)
-  initialAudio.catch(() => {})
 
   void drawFirstFrame(initial).then(resolveFirstDraw, rejectFirstDraw)
+
+  // 大きな音源の取得・デコードは最初のコマを描いたあとに始め、全画像の完了を待たずに鳴らせる状態にする。
+  const initialAudio = firstDraw.then(
+    () => (destroyed || session !== initial ? undefined : loadAudio(props, initial.controller.signal)),
+    () => undefined,
+  )
+  initialAudio.catch(() => {})
 
   const ready = (async () => {
     await firstDraw
     if (destroyed) return
-    await initial.loader.done
     const au = await initialAudio.catch(() => undefined)
     if (destroyed || session !== initial) {
       au?.stop()
       return
     }
     audio = au
-    await audio?.done
-    if (destroyed) return
     if (clockOn) {
       if (rate === 1) audio?.start(frame) // play() が音より先に来た
-    } else if (wantPlay) {
-      startClock()
-    } else {
+    } else if (!wantPlay) {
       audio?.seek(frame)
     }
+    await Promise.all([initial.loader.done, audio?.done])
+    if (destroyed || session !== initial) return
+    if (!clockOn && wantPlay) startClock()
   })()
   ready.catch(() => {}) // 呼び出し側が見ないときの unhandled rejection を避ける
 
@@ -419,21 +423,22 @@ export function createPlayer<P>(
         stale.controller.abort()
         void stale.dispose()
       }
+      const nextDuration = compositionMeta(comp, next).durationInFrames
+      const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
       const s = createSession(next)
       pendingSession = s
-      const auP = loadAudio(next, s.controller.signal)
-      auP.catch(() => {})
-      await s.loader.done.catch(() => {})
-      const au = await auP.catch(() => undefined)
+      s.loader.focus(nextFrame)
+      await s.loader.whenSettled(nextFrame)
       if (destroyed || token !== propsToken) {
-        au?.stop()
         await s.dispose()
         return
       }
-      const nextDuration = compositionMeta(comp, next).durationInFrames
-      const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
-      s.loader.focus(nextFrame)
       if (s.loader.needsPrepare) await prepareFrame(comp, next, nextFrame, s.loader).catch(() => {})
+      if (destroyed || token !== propsToken) {
+        await s.dispose()
+        return
+      }
+      const au = await loadAudio(next, s.controller.signal).catch(() => undefined)
       if (destroyed || token !== propsToken) {
         au?.stop()
         await s.dispose()

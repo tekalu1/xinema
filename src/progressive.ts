@@ -16,6 +16,8 @@ export type ProgressiveAssetsOptions = {
   concurrency?: number
   /** 今見ているコマ（読み込みの順番を決める）。既定は 0。 */
   frame?: number
+  /** 素材の一覧がそろったときに呼ぶ（キャッシュの参照引き継ぎなどに使う）。 */
+  onUsage?: (usage: AssetSourceUsage) => void
 }
 
 export type SettledKind = 'font' | 'image' | 'video'
@@ -183,10 +185,27 @@ export function loadAssetsProgressively<P>(
     if (pending.length === 0 && running === 0) finish()
   }
 
+  const ensureDiscovered = (kind: 'image' | 'video', src: string) => {
+    if (!usage || disposed || signal.aborted) return
+    const set = kind === 'image' ? usage.images : usage.videos
+    const map = kind === 'image' ? usage.imageIntervals : usage.videoIntervals
+    const list = map.get(src)
+    if (!list) map.set(src, [{ first: focusFrame, last: focusFrame }])
+    else if (!list.some((it) => focusFrame >= it.first && focusFrame <= it.last)) {
+      list.push({ first: focusFrame, last: focusFrame })
+    }
+    if (set.has(src)) return
+    set.add(src)
+    total++
+    pending.push({ kind, src })
+    pump()
+  }
+
   const scan = (async () => {
     try {
-      usage = await collectAssetSources(comp, props)
+      usage = await collectAssetSources(comp, props, { mode: 'sample', focusFrame })
       if (disposed || signal.aborted) return
+      options.onUsage?.(usage)
       modelStore = createModelStore(usage.models, platform, failures, compositionMeta(comp, props).fps)
       if (usage.models.size > 0 && !platform.loadModel) {
         for (const src of usage.models.keys()) {
@@ -209,8 +228,18 @@ export function loadAssetsProgressively<P>(
   void scan
 
   return {
-    image: (src) => imageMap.get(src),
-    video: (src) => videoMap.get(src),
+    image: (src) => {
+      const hit = imageMap.get(src)
+      if (hit !== undefined) return hit
+      ensureDiscovered('image', src)
+      return undefined
+    },
+    video: (src) => {
+      const hit = videoMap.get(src)
+      if (hit !== undefined) return hit
+      ensureDiscovered('video', src)
+      return undefined
+    },
     model: (src) => modelStore?.model(src),
     prepareModel: (src, frame) => modelStore?.prepareModel(src, frame) ?? Promise.resolve(undefined),
     modelImage: (frame, slot) => modelStore?.modelImage(frame, slot),

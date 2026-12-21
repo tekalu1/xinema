@@ -195,3 +195,11 @@ test('collectAssetSources: 長い走査の途中でホストへ返す（描画�
   assert.equal(got.images.size, 12)
   assert.ok(ticks > 0, '走査のあいだ、ほかの処理に一度も順番が回らなかった')
 })
+
+test('nodePlatform.loadImage: 同じ内容の別ファイルは重複デコードせず同じ実体を返す', async () => {
+  const copyPng = join(dir, 'red-copy.png')
+  const { copyFile } = await import('node:fs/promises')
+  await copyFile(redPng, copyPng)
+  const [a, b] = await Promise.all([nodePlatform.loadImage(redPng), nodePlatform.loadImage(copyPng)])
+  assert.strictEqual(a, b)
+})

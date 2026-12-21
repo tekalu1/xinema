@@ -38,6 +38,8 @@ function withAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
 export interface AssetScope {
   /** この期間の読み込み。同じ URL は、入れ物にあるものを使う。 */
   readonly platform: Platform
+  /** すでにキャッシュにある素材の参照をこの期間へ引き継ぐ（後ろのコマの素材が、前の期間の解放で捨てられないようにする）。 */
+  retain(images: Iterable<string>, videos: Iterable<string>): void
   /** この期間が使った素材を手放す。どこからも使われなくなった画像・動画を捨てる（動画は止める）。2 回目以降は何もしない。 */
   release(): Promise<void>
 }
@@ -160,8 +162,23 @@ export function createAssetCache(inner: Platform): AssetCache {
           : {}),
       }
 
+      const retainExisting = <T>(map: Map<string, Entry<T>>, keys: Iterable<string>) => {
+        if (released) return
+        for (const key of keys) {
+          const entry = map.get(key)
+          if (entry && !held.has(entry as Entry<unknown>)) {
+            held.add(entry as Entry<unknown>)
+            entry.refs++
+          }
+        }
+      }
+
       return {
         platform,
+        retain(imageKeys, videoKeys) {
+          retainExisting(images, imageKeys)
+          retainExisting(videos, videoKeys)
+        },
         async release() {
           if (released) return
           released = true
