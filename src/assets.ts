@@ -1,6 +1,6 @@
 // 素材（画像・フォント・動画・3D モデル）の読み込み。読み込み方は動く場所（ブラウザー・Node）の Platform が受け持つ。
 import type { Composition, FontSpec } from './composition.ts'
-import { collectImageSources, collectModelSources, collectVideoSources, compositionMeta, renderTree, resolveNodes } from './composition.ts'
+import { collectImageSources, collectModelSources, collectVideoSources, compositionFonts, compositionMeta, renderTree, resolveNodes } from './composition.ts'
 import type { ModelCamera, ModelLight, Node, VideoNode, ModelNode } from './nodes.ts'
 
 /** 画像の実体。ブラウザーでは HTMLImageElement など、Node では @napi-rs/canvas の Image。 */
@@ -371,7 +371,7 @@ export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Pl
   const imageMap = new Map<string, ImageSource>()
   const videoMap = new Map<string, VideoSource>()
   await Promise.all([
-    ...(comp.fonts ?? []).map(async (font) => {
+    ...compositionFonts(comp, props).map(async (font) => {
       try {
         await platform.loadFont(font)
       } catch (error) {

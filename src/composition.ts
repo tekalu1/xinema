@@ -17,7 +17,8 @@ export type CompositionConfig<P> = {
   duration: number | ((props: P) => number)
   /** 画面の下地。既定は黒。 */
   background?: Paint
-  fonts?: readonly FontSpec[]
+  /** 使うフォント。props から選ぶなら関数。 */
+  fonts?: readonly FontSpec[] | ((props: P) => readonly FontSpec[])
   /** 場面の木。コマの時間は `seq`・`series` の中で解かれる。 */
   render: (props: P) => Node | readonly Node[]
 }
@@ -37,6 +38,11 @@ export function compositionMeta<P>(comp: Composition<P>, props: P): CompositionM
   const d = typeof comp.duration === 'function' ? comp.duration(props) : comp.duration
   if (!Number.isInteger(d) || d < 0) throw new Error(`composition: duration は 0 以上の整数 (${d})`)
   return { width: comp.width, height: comp.height, fps: comp.fps, durationInFrames: d }
+}
+
+/** この props で読み込むフォントの一覧。 */
+export function compositionFonts<P>(comp: Composition<P>, props: P): readonly FontSpec[] {
+  return typeof comp.fonts === 'function' ? comp.fonts(props) : (comp.fonts ?? [])
 }
 
 export const framesToSeconds = (frames: number, fps: number): number => frames / fps
@@ -90,7 +96,7 @@ function resolveNode(node: Node, frame: number, out: DrawNode[]): void {
 
 /** マスクが group なら、その子の区間も同じコマで解く。 */
 function withMask(node: DrawNode, frame: number): DrawNode {
-  if (!node.mask) return node
+  if (!('mask' in node) || !node.mask) return node
   return { ...node, mask: resolveNodes([node.mask], frame)[0] as MaskNode }
 }
 
@@ -99,7 +105,7 @@ export function collectImageSources(nodes: readonly DrawNode[], into: Set<string
   for (const n of nodes) {
     if (n.type === 'image') into.add(n.src)
     else if (n.type === 'group') collectImageSources(n.children as DrawNode[], into)
-    if (n.mask) collectImageSources([n.mask], into)
+    if ('mask' in n && n.mask) collectImageSources([n.mask], into)
   }
   return into
 }

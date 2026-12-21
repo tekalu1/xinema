@@ -5,13 +5,14 @@ export { interpolate } from './interpolate.ts'
 export type { Extrapolate, InterpolateOptions } from './interpolate.ts'
 export { spring, springDuration, springPosition } from './spring.ts'
 export type { SpringConfig, SpringOptions } from './spring.ts'
-export { group, image, linearGradient, model, path, radialGradient, rect, seq, series, sound, text, video } from './nodes.ts'
+export { effect, group, image, linearGradient, model, path, radialGradient, rect, seq, series, sound, text, video } from './nodes.ts'
 export { audioTracks, volumeSamples } from './audio.ts'
 export type { AudioTrack } from './audio.ts'
 export type {
   BlendMode,
   Common,
   DrawNode,
+  EffectNode,
   ImageFit,
   ImageNode,
   LinearGradient,
@@ -36,7 +37,7 @@ export type {
   ModelCamera,
   ModelLight,
 } from './nodes.ts'
-export { collectImageSources, collectVideoSources, collectModelSources, composition, compositionMeta, framesToSeconds, renderTree, resolveFrame, secondsToFrames } from './composition.ts'
+export { collectImageSources, collectVideoSources, collectModelSources, composition, compositionFonts, compositionMeta, framesToSeconds, renderTree, resolveFrame, secondsToFrames } from './composition.ts'
 export type { Composition, CompositionConfig, CompositionMeta, FontSpec } from './composition.ts'
 export { loadAssets, videoTimeAt, modelTimeAt } from './assets.ts'
 export type { AssetFailure, AssetStore, ImageSource, LoadedAssets, Platform, VideoSource, ModelSource, ModelRenderOptions } from './assets.ts'

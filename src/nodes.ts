@@ -53,8 +53,8 @@ export type Common = {
   glow?: number
   /** 0〜1。入れ子では掛け合わさる。既定 1。 */
   opacity?: number
-  /** 原点を中心にした拡大。既定 1。 */
-  scale?: number
+  /** 原点を中心にした拡大。既定 1。縦横別は [sx, sy]。 */
+  scale?: number | readonly [number, number]
   /** 時計回りの回転（度）。 */
   rotate?: number
   /** 拡大・回転の中心。そのものの枠に対する割合 [x, y]。既定は [0.5, 0.5]（文字は置いた位置）。 */
@@ -135,6 +135,8 @@ export type TextNode = {
   /** この幅（px）を超える行があれば、全体を縮めて収める（`shrinkToFit` が true のとき）。 */
   readonly maxWidth?: number
   readonly shrinkToFit?: boolean
+  /** true なら縦書き（1 字ずつ縦に積み、複数行は右から左に並べる。長音・括弧は 90° 回転）。 */
+  readonly vertical?: boolean
 } & Common
 
 export type PathStroke = {
@@ -275,10 +277,38 @@ export type SoundNode = {
   readonly loop?: boolean
 }
 
-export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode | SeqNode | SeriesNode | SoundNode
+/**
+ * 画面全体の仕上げ（調整レイヤー）。このノードより前に描かれたキャンバス全体へ仕上げを掛けて戻す。
+ * すべて標準 Canvas2D のみで決定論的に描く（getImageData を使わない）。
+ */
+export type EffectNode = {
+  readonly type: 'effect'
+  /** 周辺減光（0〜1）。 */
+  readonly vignette?: number
+  /** 光のにじみ（0〜1）。 */
+  readonly bloom?: number
+  /** 光のにじみのぼかし半径（1/4 解像度上の px。既定 10）。 */
+  readonly bloomRadius?: number
+  /** フィルム粒子（0〜1）。 */
+  readonly grain?: number
+  /** 色ずれ（px。0〜30 程度）。 */
+  readonly chroma?: number
+  /** 水平スライスずれ（0〜1）。 */
+  readonly slices?: number
+  /** フラッシュの強さ（0〜1）。 */
+  readonly flash?: number
+  /** フラッシュの色（既定 '#FFFFFF'）。 */
+  readonly flashColor?: string
+  /** ぼかし半径（px。0〜40 程度）。 */
+  readonly blur?: number
+  /** 効果全体の強さ（0〜1。既定 1）。 */
+  readonly opacity?: number
+}
+
+export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode | EffectNode | SeqNode | SeriesNode | SoundNode
 
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
-export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode
+export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode | EffectNode
 
 /** マスクにできるもの（形・文字・画像のアルファ）。 */
 export type MaskNode = GroupNode | RectNode | ImageNode | TextNode | PathNode
@@ -333,6 +363,11 @@ export function sound(src: string, props: Omit<SoundNode, 'type' | 'src'> = {}):
 /** 3D のモデル。`seq` の中では区間の始まりが `time` の時刻になる。 */
 export function model(src: string, props: Omit<ModelNode, 'type' | 'src' | 'at'> = {}): ModelNode {
   return { type: 'model', src, ...props }
+}
+
+/** 画面全体の仕上げ（調整レイヤー）。このノードより前に描かれた内容へ仕上げを掛ける。 */
+export function effect(props: Omit<EffectNode, 'type'> = {}): EffectNode {
+  return { type: 'effect', ...props }
 }
 
 /** 動画。`seq` の中では区間の始まりが動画の 0 秒（`trim` があればその始め）になる。 */
