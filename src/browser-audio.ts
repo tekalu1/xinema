@@ -182,7 +182,7 @@ export async function createBrowserAudio<P>(
         // 鳴っている途中で読めた音は、そのときの位置から遅れて鳴らす
         if (playing) startTracks(
           tracks.filter((t) => t.src === src),
-          position,
+          nowFrame(),
         )
       } catch (error) {
         if (!signal?.aborted) failures.push({ src, error })

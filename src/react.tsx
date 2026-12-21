@@ -3,7 +3,7 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from 'react'
 import type { CSSProperties, ForwardedRef, ReactElement, Ref } from 'react'
 import type { Composition } from './composition.ts'
-import type { Platform } from './assets.ts'
+import type { AssetFailure, Platform } from './assets.ts'
 import { createPlayer } from './player.ts'
 import type { AssetProgress } from './progressive.ts'
 import type { Player, PlayerAudioOption, PlayerPreloadOption } from './player.ts'
@@ -41,6 +41,8 @@ export type PreviewHandle<P> = {
   readonly duration: number
   /** 素材の読み込みの進み具合。 */
   readonly progress: AssetProgress
+  /** 読み込みに失敗した素材。 */
+  readonly failures: readonly AssetFailure[]
   play(): void
   pause(): void
   seek(frame: number): void
@@ -88,6 +90,9 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       },
       get progress() {
         return playerRef.current?.progress ?? { loaded: 0, total: 0 }
+      },
+      get failures() {
+        return playerRef.current?.failures ?? []
       },
       play: () => playerRef.current?.play(),
       pause: () => playerRef.current?.pause(),

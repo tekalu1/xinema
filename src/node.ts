@@ -1,4 +1,5 @@
 // Node（Skia: @napi-rs/canvas）で動かすための部分。ブラウザーの側は browser.ts。
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { createCanvas, GlobalFonts, loadImage, Path2D } from '@napi-rs/canvas'
@@ -23,10 +24,37 @@ async function readSource(src: string): Promise<Buffer> {
   return readFile(src.startsWith('file:') ? fileURLToPath(src) : src)
 }
 
-/** Node 用の読み込み。画像・フォントの URL は http(s)・`file:`・ファイルのパスを受ける。 */
+const nodeDecodedImages = new Map<string, WeakRef<ImageSource>>()
+const nodeInFlightImages = new Map<string, Promise<ImageSource>>()
+const nodeImageCleanup = new FinalizationRegistry<string>((key) => {
+  const ref = nodeDecodedImages.get(key)
+  if (ref && ref.deref() === undefined) nodeDecodedImages.delete(key)
+})
+
+/** Node 用の読み込み。画像・フォントの URL は http(s)・`file:`・ファイルのパスを受ける。同じ内容の画像を重ねてデコードしない。 */
 export const nodePlatform: Platform = {
   async loadImage(src): Promise<ImageSource> {
-    return loadImage(await readSource(src))
+    const buf = await readSource(src)
+    const key = `${buf.byteLength}:${createHash('sha256').update(buf).digest('hex')}`
+    const cached = nodeDecodedImages.get(key)?.deref()
+    if (cached) return cached
+    let pending = nodeInFlightImages.get(key)
+    if (!pending) {
+      pending = loadImage(buf).then(
+        (img) => {
+          nodeInFlightImages.delete(key)
+          nodeDecodedImages.set(key, new WeakRef(img))
+          nodeImageCleanup.register(img, key)
+          return img
+        },
+        (error) => {
+          nodeInFlightImages.delete(key)
+          throw error
+        },
+      )
+      nodeInFlightImages.set(key, pending)
+    }
+    return pending
   },
   async loadFont(font: FontSpec) {
     const key = GlobalFonts.register(await readSource(font.src), font.family)

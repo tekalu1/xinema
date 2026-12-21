@@ -125,3 +125,49 @@ test('段階読み込み: 読めない素材は failures に残し、ほかを�
   assert.deepEqual(store.progress, { loaded: 2, total: 2 })
   await store.dispose()
 })
+
+test('段階読み込み: 関数子 seq の全コマを解決せず、中間だけで出る画像は遅れて読んで差し替える', async () => {
+  let evals = 0
+  const comp = composition({
+    width: 10,
+    height: 10,
+    fps: 30,
+    duration: 6000,
+    render: () =>
+      seq(6000, (f) => {
+        evals++
+        return image(f === 3000 ? 'mid.png' : 'base.png')
+      }),
+  })
+  const loadedSrcs: string[] = []
+  const platform: Platform = {
+    loadImage: async (src) => {
+      loadedSrcs.push(src)
+      return { width: 4, height: 4 }
+    },
+    loadFont: async () => {},
+  }
+  const store = loadAssetsProgressively(comp, {}, platform, { concurrency: 2, frame: 0 })
+  await store.whenSettled(0)
+  await store.done
+  // 全 6000 コマではなく先頭・末尾・注目コマの少数回しか解決していない
+  assert.ok(evals <= 10, `関数子 seq を ${evals} 回も解決した（全コマ走査になっている）`)
+  assert.deepEqual(loadedSrcs, ['base.png'])
+
+  // 中間コマにだけ出る画像は、参照された時点で遅れてキューに入って読み込まれる
+  const settled = new Promise<string>((resolve) => {
+    const off = store.onSettle((kind, src) => {
+      if (kind === 'image' && src === 'mid.png') {
+        off()
+        resolve(src)
+      }
+    })
+  })
+  store.focus(3000)
+  assert.equal(store.image('mid.png'), undefined)
+  await settled
+  assert.equal(store.image('mid.png')?.width, 4)
+  assert.equal(store.usesAt(3000, 'image', 'mid.png'), true)
+  assert.deepEqual(store.progress, { loaded: 2, total: 2 })
+  await store.dispose()
+})

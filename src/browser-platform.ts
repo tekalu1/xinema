@@ -142,24 +142,93 @@ class BrowserVideoSource implements VideoSource {
   }
 }
 
-/** ブラウザー用の読み込み。画像は `<img>`、フォントは `FontFace`、動画は `<video>`。 */
+const decodedImages = new Map<string, WeakRef<ImageSource>>()
+const inFlightImages = new Map<string, Promise<ImageSource>>()
+const imageCleanup =
+  typeof FinalizationRegistry !== 'undefined'
+    ? new FinalizationRegistry<string>((key) => {
+        const ref = decodedImages.get(key)
+        if (ref && ref.deref() === undefined) decodedImages.delete(key)
+      })
+    : undefined
+
+async function contentKey(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle
+  if (subtle) {
+    const hash = new Uint8Array(await subtle.digest('SHA-256', bytes as BufferSource))
+    let hex = ''
+    for (let i = 0; i < hash.length; i++) hex += (hash[i] as number).toString(16).padStart(2, '0')
+    return `${bytes.byteLength}:${hex}`
+  }
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] as number
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ (b + (i & 0xff)), 0x85ebca6b) >>> 0
+  }
+  return `${bytes.byteLength}:${h1.toString(16)}-${h2.toString(16)}`
+}
+
+async function decodeImageUrl(src: string, crossOrigin: boolean, signal?: AbortSignal): Promise<ImageSource> {
+  const img = new Image()
+  if (crossOrigin) img.crossOrigin = 'anonymous'
+  // 中断したら取得をやめる（src を外すと decode も止まる）
+  const onAbort = () => {
+    img.removeAttribute('src')
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    img.src = src
+    await withAbort(img.decode(), signal)
+    return img
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+async function decodeImageBuffer(buf: ArrayBuffer, contentType: string | null): Promise<ImageSource> {
+  const blob = new Blob([buf], contentType ? { type: contentType } : undefined)
+  const objectUrl = URL.createObjectURL(blob)
+  try {
+    return await decodeImageUrl(objectUrl, false)
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
+/** ブラウザー用の読み込み。画像は `<img>`、フォントは `FontFace`、動画は `<video>`。同じ内容の画像を重ねてデコードしない。 */
 export const browserPlatform: Platform = {
   async loadImage(src, signal): Promise<ImageSource> {
     if (signal?.aborted) throw abortError()
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    // 中断したら取得をやめる（src を外すと decode も止まる）
-    const onAbort = () => {
-      img.removeAttribute('src')
+    if (typeof fetch !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return decodeImageUrl(src, true, signal)
     }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      img.src = src
-      await withAbort(img.decode(), signal)
-      return img
-    } finally {
-      signal?.removeEventListener('abort', onAbort)
+    const res = await fetch(src, signal ? { signal } : undefined)
+    if (!res.ok) throw new Error(`画像を読めない (${res.status}): ${src}`)
+    const buf = await withAbort(res.arrayBuffer(), signal)
+    if (signal?.aborted) throw abortError()
+    const key = await withAbort(contentKey(new Uint8Array(buf)), signal)
+    if (signal?.aborted) throw abortError()
+    const cached = decodedImages.get(key)?.deref()
+    if (cached) return cached
+    let pending = inFlightImages.get(key)
+    if (!pending) {
+      pending = decodeImageBuffer(buf, res.headers.get('content-type')).then(
+        (img) => {
+          inFlightImages.delete(key)
+          decodedImages.set(key, new WeakRef(img))
+          imageCleanup?.register(img, key)
+          return img
+        },
+        (error) => {
+          inFlightImages.delete(key)
+          throw error
+        },
+      )
+      inFlightImages.set(key, pending)
     }
+    return withAbort(pending, signal)
   },
   async loadFont(font: FontSpec, signal?: AbortSignal) {
     const face = new FontFace(font.family, `url(${JSON.stringify(font.src)})`, {
