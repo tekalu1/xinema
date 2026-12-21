@@ -19,6 +19,18 @@ Each `TextLine` in `text(lines, props)` accepts a string, `{ text, color? }` or 
 
 Newlines inside runs also start new lines. Preview and export draw each line as a whole for alignment, fitting, stroke and shadow. Color changes use the measured width of the preceding text at the final font size. Keep ligatures and combining marks within one run.
 
+## Motion-graphics expressions
+
+All of these are plain props, so a `seq` child function can animate them per frame like `opacity`. They draw with standard Canvas2D only, so the browser canvas and `@napi-rs/canvas` give the same picture (compared by SSIM in `tests/mg-browser.test.ts`).
+
+- `blend`: `'add' | 'screen' | 'multiply' | 'overlay' | 'darken' | 'lighten' | 'color-dodge' | 'color-burn' | 'hard-light' | 'soft-light' | 'difference' | 'exclusion'` on any node. The node (children included) is flattened into one layer and composited once. `add` is `lighter`.
+- `mask` (+ `maskInvert`): a `group`, `rect`, `image`, `text` or `path` whose alpha cuts the node out (`destination-in`, or `destination-out` when inverted). It shares the node's coordinates and transform. A `path` mask needs a `fill`. `seq` is not allowed.
+- `letterSpacing` (px, may be negative) on `text`: each grapheme is placed by hand, keeping kerning, so any font works and Safari needs no `ctx.letterSpacing`. It scales with `shrinkToFit` and works with runs, stroke, shadow and `visibleChars`.
+- `path.stroke.progress` (0–1): draws the line from its start to that fraction of its total length with `setLineDash`. Several subpaths count one after another. The length comes from `src/path-length.ts` (arcs and curves are flattened), because neither canvas exposes it.
+- `radialGradient(stops, { center?, radius?, inner? })` as a `rect` fill or a `path` fill/stroke. Values are fractions of the painted box; `radius` 1 is the half diagonal and `inner` defaults to 0. Text colors stay plain colors.
+
+`rect({ fill: radialGradient([[0, '#fff'], [1, '#f06']], { radius: 0.5 }), blend: 'screen', mask: text('MG', { font, size: 90 }) })`
+
 ## 3D models
 
 ### Entry points

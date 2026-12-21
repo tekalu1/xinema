@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createCanvas } from '@napi-rs/canvas'
-import { collectImageSources, collectVideoSources, composition, group, image, resolveFrame, seq, series, video } from '../src/index.ts'
+import { collectImageSources, collectVideoSources, composition, group, image, rect, resolveFrame, seq, series, video } from '../src/index.ts'
 import type { Platform } from '../src/index.ts'
 import { collectAssetSources } from '../src/assets.ts'
 import { loadAssets, nodePlatform } from '../src/node.ts'
@@ -96,6 +96,20 @@ test('画像: 読んだ画像を cover で枠いっぱいに描く（切れる�
   const k = scan(shoot(contain, {}, 0, store), isRed)
   // 横長なので、100×50 が中央に入る
   assert.deepEqual([k.x0, k.y0, k.width, k.height], [0, 25, 100, 50])
+})
+
+test('mask: 画像もマスクにでき、マスクの画像も集めて読む', async () => {
+  // 40×20 の赤い画像を contain で 100×100 の中央（0,25〜100,75）に置き、その形で青い面を切り抜く
+  const comp = composition({
+    width: 100, height: 100, fps: 30, duration: 1,
+    render: () => rect({ fill: '#0000ff', mask: image(redPng, { fit: 'contain' }) }),
+  })
+  assert.deepEqual([...(await collectAssetSources(comp, {})).images], [redPng])
+  const store = await loadAssets(comp, {}, nodePlatform)
+  assert.deepEqual(store.failures, [])
+  const s = shoot(comp, {}, 0, store)
+  const blue = scan(s, (r, g, b) => b > 200 && r < 60 && g < 60)
+  assert.deepEqual([blue.x0, blue.y0, blue.width, blue.height], [0, 25, 100, 50])
 })
 
 test('画像が読めなくても描ける（代わりの枠が出る）', async () => {

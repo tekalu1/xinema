@@ -1,4 +1,4 @@
-import type { Node, DrawNode, Paint } from './nodes.ts'
+import type { Node, DrawNode, MaskNode, Paint } from './nodes.ts'
 
 export type FontSpec = {
   /** 描画のコードで `font` に書く名前。 */
@@ -78,14 +78,20 @@ function resolveNode(node: Node, frame: number, out: DrawNode[]): void {
     case 'group': {
       const children: DrawNode[] = []
       for (const c of node.children) resolveNode(c, frame, children)
-      out.push({ ...node, children })
+      out.push(withMask({ ...node, children }, frame))
       return
     }
     case 'sound':
       return // 音は描かない（audioTracks が受け持つ）
     default:
-      out.push(node.type === 'video' || node.type === 'model' ? { ...node, at: frame } : node)
+      out.push(withMask(node.type === 'video' || node.type === 'model' ? { ...node, at: frame } : node, frame))
   }
+}
+
+/** マスクが group なら、その子の区間も同じコマで解く。 */
+function withMask(node: DrawNode, frame: number): DrawNode {
+  if (!node.mask) return node
+  return { ...node, mask: resolveNodes([node.mask], frame)[0] as MaskNode }
 }
 
 /** コマの木から、使う画像の URL を集める。 */
@@ -93,6 +99,7 @@ export function collectImageSources(nodes: readonly DrawNode[], into: Set<string
   for (const n of nodes) {
     if (n.type === 'image') into.add(n.src)
     else if (n.type === 'group') collectImageSources(n.children as DrawNode[], into)
+    if (n.mask) collectImageSources([n.mask], into)
   }
   return into
 }

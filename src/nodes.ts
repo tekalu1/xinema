@@ -5,11 +5,47 @@ export type GradientStop = readonly [offset: number, color: string]
 /** 直線のグラデーション。角度は CSS と同じ（0 = 下から上、90 = 左から右、180 = 上から下）。 */
 export type LinearGradient = { readonly type: 'linear'; readonly angle: number; readonly stops: readonly GradientStop[] }
 
+/**
+ * 放射のグラデーション（中心から外へ）。位置と大きさは、塗る枠に対する割合で書く。
+ * `radius` は枠の中心から角までの距離（半対角線）を 1 とした外側の半径、`inner` は内側の半径（既定 0）。
+ */
+export type RadialGradient = {
+  readonly type: 'radial'
+  readonly stops: readonly GradientStop[]
+  /** 中心。枠に対する割合 [x, y]。既定は [0.5, 0.5]。 */
+  readonly center?: readonly [number, number]
+  /** 外側の半径。既定 1（中心から枠の角まで）。 */
+  readonly radius?: number
+  /** 内側の半径。既定 0。 */
+  readonly inner?: number
+}
+
 /** 塗り。色（CSS の色の文字列）かグラデーション。 */
-export type Paint = string | LinearGradient
+export type Paint = string | LinearGradient | RadialGradient
+
+/** 層の重ね方。`add` は加算（canvas の `lighter`）。 */
+export type BlendMode =
+  | 'add'
+  | 'screen'
+  | 'multiply'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'hard-light'
+  | 'soft-light'
+  | 'difference'
+  | 'exclusion'
 
 /** どの描くものにも付けられる、見た目の共通の指定。 */
 export type Common = {
+  /** 下の絵への重ね方（そのものを 1 枚に畳んでから重ねる）。省くと普通に重ねる。 */
+  blend?: BlendMode
+  /** この形のアルファで、そのもの（子を含む）を切り抜く。`seq` は使えない。マスクの座標・変形はそのものと同じ空間。 */
+  mask?: MaskNode
+  /** true なら、マスクの外側だけを残す。 */
+  maskInvert?: boolean
   /** Blur radius and horizontal red/blue displacement in pixels. Grain and glow: 0–100. */
   blur?: number
   rgb?: number
@@ -89,6 +125,8 @@ export type TextNode = {
   readonly weight?: number
   /** 行の高さ（size に対する倍率）。既定 1.05。 */
   readonly lineHeight?: number
+  /** 字と字の間に足す幅（px。負なら詰める）。どの書体でも 1 字ずつ置くので、等幅でなくても揃う。`shrinkToFit` では一緒に縮む。 */
+  readonly letterSpacing?: number
   /** 既定は白。行と断片の色が優先。 */
   readonly color?: string
   readonly align?: 'left' | 'center' | 'right'
@@ -98,6 +136,14 @@ export type TextNode = {
   readonly maxWidth?: number
   readonly shrinkToFit?: boolean
 } & Common
+
+export type PathStroke = {
+  readonly width: number
+  /** 色かグラデーション（枠に対する割合で書く）。 */
+  readonly color: Paint
+  /** 0〜1。線を始点から、全体の長さのこの割合まで描く（複数の線は続けて数える）。省くと全部。 */
+  readonly progress?: number
+}
 
 /**
  * 線で囲んだ形（SVG の path の書き方 `d`）。ベクターの絵・図形を描く。
@@ -117,7 +163,7 @@ export type PathNode = {
   /** 塗り。省くと塗らない。 */
   readonly fill?: Paint
   /** 縁取り（太さは形の座標の単位。角は丸める）。 */
-  readonly stroke?: { readonly width: number; readonly color: string }
+  readonly stroke?: PathStroke
   /** 形の外形から落とす影。 */
   readonly shadow?: TextShadow
 } & Common
@@ -234,8 +280,19 @@ export type Node = GroupNode | RectNode | ImageNode | TextNode | PathNode | Mode
 /** 描く実体（時間の区間を解いたあとに残るもの）。 */
 export type DrawNode = GroupNode | RectNode | ImageNode | TextNode | PathNode | ModelNode | VideoNode
 
+/** マスクにできるもの（形・文字・画像のアルファ）。 */
+export type MaskNode = GroupNode | RectNode | ImageNode | TextNode | PathNode
+
 export function linearGradient(angle: number, stops: readonly GradientStop[]): LinearGradient {
   return { type: 'linear', angle, stops }
+}
+
+/** 放射のグラデーション。位置と大きさは塗る枠に対する割合。 */
+export function radialGradient(
+  stops: readonly GradientStop[],
+  props: Omit<RadialGradient, 'type' | 'stops'> = {},
+): RadialGradient {
+  return { type: 'radial', stops, ...props }
 }
 
 export function group(children: readonly Node[], common: Common = {}): GroupNode {
