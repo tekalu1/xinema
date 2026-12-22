@@ -26,6 +26,46 @@ before(async () => {
   assets = loaded
 })
 
+test('group view は画面まるごとの絵を四角に縮めて置き、外を切る', () => {
+  const picture = [
+    rect({ fill: '#ff0000' }),
+    // 画面の外へはみ出す形。縮めた四角の外へ漏れない。
+    rect({ x: -50, y: 0, width: 100, height: 60, fill: '#00ff00' }),
+  ]
+  const shot = (view: Parameters<typeof group>[1], background = '#000000') => shoot(one({
+    width: 100, height: 60, background, render: () => group(picture, view),
+  }), {}, 0)
+  const small = shot({ view: { x: 40, y: 20, width: 50, height: 30 } })
+  assert.deepEqual(small.px(50, 30), [0, 255, 0, 255], '左半分は縮んだ緑')
+  assert.deepEqual(small.px(80, 30), [255, 0, 0, 255], '右半分は縮んだ赤')
+  for (const [x, y] of [[20, 30], [95, 30], [60, 10], [60, 55]] as const) {
+    assert.deepEqual(small.px(x, y), [0, 0, 0, 255], `四角の外 ${x},${y}`)
+  }
+  // contain は余りを透明のまま残し、cover は四角いっぱいに切り取る。
+  const contain = shot({ view: { x: 0, y: 0, width: 100, height: 30 } })
+  assert.deepEqual(contain.px(10, 15), [0, 0, 0, 255])
+  const cover = shot({ view: { x: 0, y: 0, width: 100, height: 30, fit: 'cover' } })
+  assert.deepEqual(cover.px(10, 15), [0, 255, 0, 255])
+  assert.deepEqual(cover.px(90, 15), [255, 0, 0, 255])
+  assert.deepEqual(cover.px(90, 45), [0, 0, 0, 255])
+  // 共通の指定は四角を枠にする。
+  const faded = shot({ view: { x: 40, y: 20, width: 50, height: 30 }, scale: 0.5, opacity: 0.5 })
+  assert.deepEqual(faded.px(42, 22), [0, 0, 0, 255])
+  assert.ok(Math.abs(faded.px(70, 35)[0] - 128) <= 1)
+  // 画面の外の四角は何も描かない。
+  assert.deepEqual(shot({ view: { x: 200, width: 10, height: 10 } }).px(50, 30), [0, 0, 0, 255])
+})
+
+test('group view の中のぼかしと影は、絵と同じ割合で縮む', () => {
+  const content = () => [group([rect({ x: 80, y: 0, width: 80, height: 120, fill: '#ffffff' })], { blur: 8 })]
+  const full = shoot(one({ width: 160, height: 120, render: content }), {}, 0)
+  const half = shoot(one({ width: 160, height: 120, render: () => group(content(), { view: { width: 80, height: 60 } }) }), {}, 0)
+  // 原寸の (2x, 2y) と、半分の view の (x, y) はほぼ同じ明るさ。
+  for (const x of [34, 38, 40, 42, 46]) {
+    assert.ok(Math.abs(half.px(x, 30)[0] - full.px(x * 2, 60)[0]) <= 24, `x=${x} ${half.px(x, 30)[0]} ${full.px(x * 2, 60)[0]}`)
+  }
+})
+
 test('per-frame filters and stable text reveal', () => {
   const shot = (fx: Parameters<typeof group>[1], frame = 0) => shoot(one({
     width: 100, height: 60, render: () => group([rect({ width: 50, fill: gray })], fx),

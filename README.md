@@ -166,6 +166,10 @@ Install the optional dependencies you need: `three` for the browser; `three`, `w
 
 `npm run bench:3d` runs a long, heavy 3D export (1,800 frames by default) and prints time and peak memory. It is not part of `npm test`.
 
+## Picture in picture
+
+A `group` with `view` draws its children as a picture of the whole canvas, shrunk into the box and clipped to it: `group(nodes, { view: { x: 40, y: 40, width: 360, height: 202 } })`. `fit` is `'contain'` (default), `'cover'` or `'fill'`. The offscreen buffer is only as large as the box, so a grid of views stays cheap, and blur and shadows inside shrink with the picture. No background is painted; add a `rect` to the children if you need one.
+
 ## Audio
 
 Add `sound('./music.mp3', { volume: 0.5 })` to a `seq` (or use `video(src, { muted: false })`). `renderVideo` then mixes the audio and muxes it into the MP4 automatically; pass `audio: false` to disable it, or `audio: 'file.m4a'` to use your own track. In the browser, pass an `AudioContext` as the player's `audio` option (or `<Preview audio>`) and call `audioContext.resume()` from a user gesture. Audio is muted when `playbackRate` is not `1`.
