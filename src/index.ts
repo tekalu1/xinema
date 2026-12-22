@@ -13,6 +13,7 @@ export type {
   Common,
   DrawNode,
   EffectNode,
+  GroupView,
   ImageFit,
   ImageNode,
   LinearGradient,

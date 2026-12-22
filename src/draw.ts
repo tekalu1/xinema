@@ -1,7 +1,7 @@
 // 描く。Canvas2D の API だけを使うので、ブラウザーの <canvas> でも Node の Skia（@napi-rs/canvas）でも同じコードが動く。
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
-import type { DrawNode, EffectNode, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
+import type { DrawNode, EffectNode, GroupView, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
 import { pathPieces } from './path-length.ts'
 import type { AssetStore } from './assets.ts'
 import { modelTimeAt, videoTimeAt } from './assets.ts'
@@ -188,7 +188,7 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
 
 // Reuse transparent layers per destination, including nested groups.
 // Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom,
-// 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4.
+// 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4, 7: the picture of a group `view`.
 const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 
@@ -582,12 +582,55 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   dest.restore()
 }
 
+/** `view` の絵の置き方。`to` は画面まるごとの絵を置く四角、`seen` はそのうち枠に入る所。何も見えなければ null。 */
+function viewPlacement(view: GroupView, env: Env): { to: Box; seen: Box; k: number } | null {
+  const box = boxOf(view, env)
+  const to = fitRect(view.fit ?? 'contain', env.width, env.height, box)
+  const x = Math.max(box.x, to.x)
+  const y = Math.max(box.y, to.y)
+  const w = Math.min(box.x + box.w, to.x + to.w) - x
+  const h = Math.min(box.y + box.h, to.y + to.h) - y
+  return w > 0 && h > 0 ? { to, seen: { x, y, w, h }, k: Math.max(to.w / env.width, to.h / env.height) } : null
+}
+
+/** 子を描く間だけ、出力の倍率を `view` の縮み分にする（3D の枠の番号は通しで数えるので、env は作り直さない）。 */
+function atViewScale(env: Env, k: number, run: () => void): void {
+  const { scale, pixelWidth, pixelHeight } = env
+  env.scale = scale * k
+  env.pixelWidth = Math.max(1, Math.round(env.width * env.scale))
+  env.pixelHeight = Math.max(1, Math.round(env.height * env.scale))
+  try {
+    run()
+  } finally {
+    Object.assign(env, { scale, pixelWidth, pixelHeight })
+  }
+}
+
+function drawView(ctx: Canvas2D, children: readonly DrawNode[], view: GroupView, env: Env): void {
+  const placed = viewPlacement(view, env)
+  if (!placed) return
+  const { to, seen, k } = placed
+  const width = Math.max(1, Math.round(seen.w * env.scale))
+  const height = Math.max(1, Math.round(seen.h * env.scale))
+  const layer = layerFor(ctx, width, height, 7)
+  layer.save()
+  layer.scale(width / seen.w, height / seen.h)
+  layer.translate(to.x - seen.x, to.y - seen.y)
+  layer.scale(to.w / env.width, to.h / env.height)
+  atViewScale(env, k, () => {
+    for (const c of children) drawNode(layer as unknown as Canvas2D, c, env)
+  })
+  layer.restore()
+  ;(ctx as unknown as CanvasRenderingContext2D).drawImage(layer.canvas, seen.x, seen.y, seen.w, seen.h)
+}
+
 function drawContent(ctx: Canvas2D, node: DrawNode, env: Env): void {
   switch (node.type) {
     case 'group': {
       ctx.save()
-      applyCommon(ctx, node, { x: 0, y: 0, w: env.width, h: env.height })
-      for (const c of node.children) drawNode(ctx, c as DrawNode, env)
+      applyCommon(ctx, node, boxOf(node.view ?? {}, env))
+      if (node.view) drawView(ctx, node.children as readonly DrawNode[], node.view, env)
+      else for (const c of node.children) drawNode(ctx, c as DrawNode, env)
       ctx.restore()
       return
     }
@@ -1064,7 +1107,13 @@ export async function prepareFrame<P>(
 
 function collectPrepareJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): void {
   if (node.type === 'group') {
-    for (const c of node.children) collectPrepareJobs(c as DrawNode, env, jobs)
+    const children = () => {
+      for (const c of node.children) collectPrepareJobs(c as DrawNode, env, jobs)
+    }
+    if (!node.view) return children()
+    // 描くときと同じ条件で数える（見えない view の中身は、3D の枠も動画の時刻合わせも要らない）。
+    const placed = viewPlacement(node.view, env)
+    if (placed) atViewScale(env, placed.k, children)
     return
   }
   if (node.type === 'video') {

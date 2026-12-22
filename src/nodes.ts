@@ -63,7 +63,25 @@ export type Common = {
   translate?: readonly [number, number]
 }
 
-export type GroupNode = { readonly type: 'group'; readonly children: readonly Node[] } & Common
+export type GroupNode = {
+  readonly type: 'group'
+  readonly children: readonly Node[]
+  /**
+   * 子を「画面まるごとの絵」として描き、この四角に縮めて置く（四角の外は切る）。下書きは四角の画素数だけなので、
+   * 何枚並べても全画面の層は増えない。子の中のぼかし・影・層は同じ割合で縮む。下地は描かない（要るなら子に `rect` を置く）。
+   * 共通の指定の枠（`origin` の基準）はこの四角。
+   */
+  readonly view?: GroupView
+} & Common
+
+/** `GroupNode.view`。省いた値は画面いっぱい。`fit` は画面の絵の収め方（既定 contain。余りは透明）。 */
+export type GroupView = {
+  readonly x?: number
+  readonly y?: number
+  readonly width?: number
+  readonly height?: number
+  readonly fit?: ImageFit
+}
 
 export type RectNode = {
   readonly type: 'rect'
@@ -325,7 +343,7 @@ export function radialGradient(
   return { type: 'radial', stops, ...props }
 }
 
-export function group(children: readonly Node[], common: Common = {}): GroupNode {
+export function group(children: readonly Node[], common: Common & Pick<GroupNode, 'view'> = {}): GroupNode {
   return { type: 'group', children, ...common }
 }
 
