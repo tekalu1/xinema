@@ -24,7 +24,7 @@ Newlines inside runs also start new lines. Preview and export draw each line as 
 All of these are plain props, so a `seq` child function can animate them per frame like `opacity`. They draw with standard Canvas2D only, so the browser canvas and `@napi-rs/canvas` give the same picture (compared by SSIM in `tests/mg-browser.test.ts`).
 
 - `blend`: `'add' | 'screen' | 'multiply' | 'overlay' | 'darken' | 'lighten' | 'color-dodge' | 'color-burn' | 'hard-light' | 'soft-light' | 'difference' | 'exclusion'` on any node. The node (children included) is flattened into one layer and composited once. `add` is `lighter`.
-- `mask` (+ `maskInvert`): a `group`, `rect`, `image`, `text` or `path` whose alpha cuts the node out (`destination-in`, or `destination-out` when inverted). It shares the node's coordinates and transform. A `path` mask needs a `fill`. `seq` is not allowed.
+- `mask` (+ `maskInvert`): a `group`, `rect`, `image`, `text` or `path` whose alpha cuts the node out (`destination-in`, or `destination-out` when inverted). It is drawn in the parent's coordinates: the node's own `translate`, `scale`, `rotate` and `opacity` do not apply to it (give the mask its own), while those of ancestor groups apply to both. A `path` mask needs a `fill`. `seq` is not allowed.
 - `view` on `group` (`{ x?, y?, width?, height?, fit? }`): draws the children as a picture of the whole canvas, shrunk into the box and clipped to it (`fit` `contain` by default, `cover`, `fill`). The offscreen buffer is only as large as the visible box, and blur, shadows and inner layers are processed at the reduced scale, so a grid of views stays cheap. No background is painted.
 - `letterSpacing` (px, may be negative) on `text`: each grapheme is placed by hand, keeping kerning, so any font works and Safari needs no `ctx.letterSpacing`. It scales with `shrinkToFit` and works with runs, stroke, shadow and `visibleChars`.
 - `path.stroke.progress` (0–1): draws the line from its start to that fraction of its total length with `setLineDash`. Several subpaths count one after another. The length comes from `src/path-length.ts` (arcs and curves are flattened), because neither canvas exposes it.
@@ -35,6 +35,14 @@ All of these are plain props, so a `seq` child function can animate them per fra
 - `CompositionConfig.fonts`: accepts a static array or `(props) => readonly FontSpec[]` so only fonts used by the props are loaded.
 
 `rect({ fill: radialGradient([[0, '#fff'], [1, '#f06']], { radius: 0.5 }), blend: 'screen', mask: text('MG', { font, size: 90 }) })`
+
+## Framing images and videos
+
+`focus: [fx, fy]` on `image` and `video` places a picture whose size differs from its box (the overflow of `cover`, the margin of `contain`): 0 aligns the picture's left or top edge with the box, 1 the right or bottom edge. The default `[0.5, 0.5]` centers it. Values are not clamped.
+
+## Sound panning
+
+`sound(src, { pan: (frame) => number })` moves a sound between left (-1) and right (1), counting frames from the start of the sound and joining them linearly like `volume`. Export and preview use the `StereoPannerNode` formula for stereo input (mono sources are upmixed first), values are clamped to -1..1 and non-finite values are centered. Without `pan` the channels are untouched. `video` sound has no pan.
 
 ## Scaled rendering and selective loading
 
@@ -89,6 +97,7 @@ The browser player (`src/player.ts`) does not wait for the whole composition bef
 - `loadAssetsProgressively` (`src/progressive.ts`) scans the scene once with `collectAssetSources`, which returns each image and video source with the frame intervals where it is visible. Fonts are queued first, then images and videos nearest to the focused frame, through a worker pool whose size is `preload.concurrency` (default 3). 3D models keep the existing windowed loading in `createModelStore` and are not part of the pool or of the progress count.
 - `whenSettled(frame)` resolves when every image and video visible at that frame has loaded or failed; a failure counts as settled and draws the placeholder. The player draws the first frame from it, and `ready` still waits for every asset and for the initial audio decode.
 - `Player.progress` is `{ loaded, total }` over fonts, images and videos.
+- The browser video platform gives up on a video whose metadata has not arrived after 8 seconds; it counts as a failed source, so it does not keep the first frame waiting.
 - Seeks, `play()` and each playback tick call `focus(frame)`, so the loader re-orders the remaining work from the new position.
 - During playback the clock never waits: an image or video that is still missing draws the existing placeholder and a coalesced redraw fills it in when it arrives; while video or model preparation is pending, that tick's draw is skipped instead of blocking.
 - Audio is decoded nearest-first with a concurrency of 3. `play()` starts the tracks that are decoded, and a track that finishes decoding while playing starts at the current position; an undecoded track stays silent until it arrives instead of holding the clock.

@@ -1,6 +1,6 @@
 // ブラウザーで音を鳴らす部品（Web Audio）。`audioTracks` の一覧をそのまま鳴らす。
 // 時計は持たない。再生機（プレーヤー）が `start(frame)`・`stop()`・`seek(frame)` を呼ぶ。
-import { audioTracks, volumeSamples } from './audio.ts'
+import { audioTracks, panSamples, volumeSamples } from './audio.ts'
 import type { AudioTrack } from './audio.ts'
 import type { Composition } from './composition.ts'
 import { compositionMeta } from './composition.ts'
@@ -69,11 +69,12 @@ export async function createBrowserAudio<P>(
   const cache = options.cache
 
   const volumes = new Map<AudioTrack, Float32Array>()
-  const live = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>()
+  type Live = { source: AudioBufferSourceNode; gain: GainNode; panner?: StereoPannerNode }
+  const live = new Set<Live>()
   let position = 0
   let playing = false
 
-  const release = (item: { source: AudioBufferSourceNode; gain: GainNode }) => {
+  const release = (item: Live) => {
     live.delete(item)
     item.source.onended = null
     try {
@@ -83,6 +84,7 @@ export async function createBrowserAudio<P>(
     }
     item.source.disconnect()
     item.gain.disconnect()
+    item.panner?.disconnect()
   }
 
   const stop = () => {
@@ -137,8 +139,21 @@ export async function createBrowserAudio<P>(
           gain.gain.linearRampToValueAtTime(vs[k] as number, now + (tStart + k / fps - cur))
         }
       }
-      source.connect(gain).connect(destination)
-      const item = { source, gain }
+      source.connect(gain)
+      const item: Live = { source, gain }
+      const ps = panSamples(track, Math.ceil(track.duration) + 1)
+      if (ps) {
+        const panner = ctx.createStereoPanner()
+        // 書き出しと同じく、モノラルは左右に広げてから振る
+        gain.channelCountMode = 'explicit'
+        gain.channelCount = 2
+        panner.pan.setValueAtTime((ps[k0] as number) * (1 - frac) + (ps[k0 + 1] as number) * frac, now)
+        for (let k = k0 + 1; k <= Math.ceil(track.duration); k++) {
+          panner.pan.linearRampToValueAtTime(ps[k] as number, now + (tStart + k / fps - cur))
+        }
+        gain.connect(panner).connect(destination)
+        item.panner = panner
+      } else gain.connect(destination)
       live.add(item)
       source.onended = () => release(item)
     }

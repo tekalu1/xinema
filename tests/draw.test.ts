@@ -1,6 +1,7 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
+import { createCanvas } from '@napi-rs/canvas'
 import { composition, drawFrame, effect, fitRect, gradientLine, group, image, linearGradient, path, prepareFrame, rect, shrinkFactor, text, video } from '../src/index.ts'
 import type { AssetStore, Composition } from '../src/index.ts'
 import { createFrameCanvas, loadAssets, nodePlatform } from '../src/node.ts'
@@ -173,6 +174,48 @@ test('fitRect: cover / contain / fill', () => {
   assert.deepEqual(fitRect('fill', 200, 100, box), box)
   // 枠が原点でなくても中心に置く
   assert.deepEqual(fitRect('contain', 100, 200, { x: 10, y: 20, w: 100, h: 100 }), { x: 35, y: 20, w: 50, h: 100 })
+})
+
+test('image・video の focus: はみ出す分をどちらへ寄せるか（省くと中央）', () => {
+  // 左半分が赤・右半分が青の 2:1 の絵を、正方形の枠に cover で置く
+  const picture = createCanvas(200, 100)
+  const paint = picture.getContext('2d')
+  paint.fillStyle = '#ff0000'
+  paint.fillRect(0, 0, 100, 100)
+  paint.fillStyle = '#0000ff'
+  paint.fillRect(100, 0, 100, 100)
+  const loaded: AssetStore = {
+    image: () => picture as never,
+    video: () => ({ width: 200, height: 100, image: picture, seek: async () => {}, dispose: () => {} }),
+  }
+  const colors = (node: ReturnType<typeof image> | ReturnType<typeof video>) => {
+    const got = shoot(one({ width: 100, height: 100, render: () => node }), {}, 0, loaded)
+    return [got.px(10, 50), got.px(90, 50)]
+  }
+  const red = [255, 0, 0, 255]
+  const blue = [0, 0, 255, 255]
+  for (const make of [image, video]) {
+    assert.deepEqual(colors(make('x')), [red, blue])
+    assert.deepEqual(colors(make('x', { focus: [0, 0.5] })), [red, red])
+    assert.deepEqual(colors(make('x', { focus: [1, 0.5] })), [blue, blue])
+  }
+  // contain の余りにも同じ寄せ方が効く。fill は枠そのまま
+  const box = { x: 10, y: 20, w: 100, h: 100 }
+  assert.deepEqual(fitRect('contain', 200, 100, box, [0.5, 1]), { x: 10, y: 70, w: 100, h: 50 })
+  assert.deepEqual(fitRect('fill', 200, 100, box, [0, 0]), box)
+})
+
+test('mask は親の座標で描く: そのもの自身の変形は掛からず、親の group の変形は両方に掛かる', () => {
+  const mask = () => rect({ x: 0, y: 0, width: 40, height: 40, fill: '#000' })
+  const box = (common: object) => rect({ x: 0, y: 0, width: 40, height: 40, fill: '#ffffff', mask: mask(), ...common })
+  const shot = (node: ReturnType<typeof rect> | ReturnType<typeof group>) =>
+    scan(shoot(one({ width: 100, height: 100, background: '#000000', render: () => node }), {}, 0), isWhite)
+  // そのもの自身の移動: mask は動かないので、重なる所だけが残る
+  const own = shot(box({ translate: [20, 0] }))
+  assert.deepEqual([own.x0, own.width, own.height], [20, 20, 40])
+  // 親の移動: 中身も mask も一緒に動く
+  const parent = shot(group([box({})], { translate: [20, 0] }))
+  assert.deepEqual([parent.x0, parent.width, parent.height], [20, 40, 40])
 })
 
 test('gradientLine: CSS の角度の向き', () => {

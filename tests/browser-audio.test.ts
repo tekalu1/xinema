@@ -42,12 +42,12 @@ const peaks = (data, windows) => windows.map(([a, b]) => {
   for (let i = Math.round(a * SR); i < Math.round(b * SR); i++) m = Math.max(m, Math.abs(data[i]))
   return m
 })
-async function run(comp, seconds, windows, drive) {
+async function run(comp, seconds, windows, drive, channel = 0) {
   const ctx = new OfflineAudioContext(2, Math.round(seconds * SR), SR)
   const audio = await createBrowserAudio(ctx, comp, {})
   drive(audio)
   const buf = await ctx.startRendering()
-  return { length: buf.length, peaks: peaks(buf.getChannelData(0), windows), failures: audio.failures.length }
+  return { length: buf.length, peaks: peaks(buf.getChannelData(channel), windows), failures: audio.failures.length }
 }
 try {
   const base = { width: 8, height: 8, fps: 30 }
@@ -83,6 +83,11 @@ try {
   // 0.5 倍速: 0.2〜0.5 秒（0.3 秒の有音）が 0.6 秒に伸びる。途中（0.3 秒 = コマ 9）から始めると残り 0.3 秒だけ鳴る
   const vidSlow = composition({ ...base, duration: 45, render: () => seq(45, video('/step.wav', { muted: false, trim: [0.2, 0.8], playbackRate: 0.5 })) })
   out.vs = await run(vidSlow, 1.2, [[0.05, 0.25], [0.35, 0.9]], (a) => a.start(9))
+  // pan: 前半は左いっぱい、後半は右いっぱい（モノラルの素材は左右に広げてから振る）
+  const panned = composition({ ...base, duration: 30, render: () => sound('/long.wav', { pan: (f) => (f < 15 ? -1 : 1) }) })
+  const sides = [[0.05, 0.4], [0.6, 0.95]]
+  out.pl = await run(panned, 1, sides, (a) => a.start(0), 0)
+  out.pr = await run(panned, 1, sides, (a) => a.start(0), 1)
   await post(out)
 } catch (e) {
   await post({ error: String(e && e.stack || e) })
@@ -93,7 +98,7 @@ const chrome = findChrome()
 const skip: string | false = chrome || process.env['CI'] ? false : 'Chrome が見つからない'
 
 type Run = { length: number; peaks: number[]; failures: number }
-type Out = { error?: string } & Record<'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'vm' | 'vf' | 'vl' | 'vs', Run>
+type Out = { error?: string } & Record<'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'vm' | 'vf' | 'vl' | 'vs' | 'pl' | 'pr', Run>
 
 test('ブラウザーの音（Web Audio）: 長さ・開始・音量・途中から・seek・停止・ループ・動画の音（速さ）が合う', { skip, timeout: 120_000 }, async () => {
   const got = await runInChrome<Out>(chrome as string, {
@@ -130,4 +135,7 @@ test('ブラウザーの音（Web Audio）: 長さ・開始・音量・途中か
   got.vl.peaks.forEach((p, i) => near(p, [0.5, 0, 0.5, 0][i] as number))
   // vs: 0.5倍速の途中（0.3s）から → 残り 0.3s が有音、その後無音
   got.vs.peaks.forEach((p, i) => near(p, [0.5, 0][i] as number))
+  // pan: 左いっぱいでは左に左右の和（0.5 + 0.5）、右は無音。右いっぱいはその逆
+  got.pl.peaks.forEach((p, i) => near(p, [1, 0][i] as number))
+  got.pr.peaks.forEach((p, i) => near(p, [0, 1][i] as number))
 })

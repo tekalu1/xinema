@@ -64,8 +64,33 @@ try {
 }
 </script>`
 
+// 動画の情報がいつまでも来ないとき。src を捨てて何のイベントも起きなくし、8 秒の上限だけを 50ms に縮める。
+const METADATA_PAGE = `<!doctype html><meta charset="utf-8"><title>xinema</title>
+<script type="module">
+import { composition, video } from '/src/index.ts'
+import { browserPlatform, loadAssets } from '/src/browser.ts'
+const post = (o) => fetch('/result', { method: 'POST', body: JSON.stringify(o) })
+try {
+  Object.defineProperty(HTMLMediaElement.prototype, 'src', { configurable: true, set() {}, get: () => '' })
+  const real = window.setTimeout.bind(window)
+  window.setTimeout = (fn, ms) => real(fn, ms === 8000 ? 50 : ms)
+  const comp = composition({ width: 64, height: 48, fps: 10, duration: 30, render: () => video('/never.mp4') })
+  const assets = await loadAssets(comp, {}, browserPlatform)
+  await post({ failures: assets.failures.map((f) => String(f.error)) })
+} catch (e) {
+  await post({ error: String(e && e.stack || e) })
+}
+</script>`
+
 const chrome = findChrome()
 const skip =!ff ? 'ffmpeg が見つからない' : chrome ? false : 'Chrome が見つからない'
+
+test('動画ノード: 情報が来ない動画は、上限で読み込みの失敗にする', { skip: chrome ? false : 'Chrome が見つからない', timeout: 60_000 }, async () => {
+  const got = await runInChrome<{ error?: string; failures: string[] }>(chrome as string, { page: METADATA_PAGE })
+  assert.equal(got.error, undefined, got.error)
+  assert.equal(got.failures.length, 1)
+  assert.match(got.failures[0] as string, /動画の情報が読めない/)
+})
 
 test('動画ノード: rVFC が来なくても seek は保険の 4 秒まで待たない', { skip, timeout: 120_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'xinema-video-rvfc-'))
