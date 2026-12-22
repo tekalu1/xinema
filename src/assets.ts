@@ -359,13 +359,64 @@ export function createModelStore(
   }
 }
 
-/**
- * 場面が使う画像とフォントと動画を読む。3D モデルはメモリを使いすぎないよう、この時点では読まず、
- * `prepareModel` が呼ばれたコマと少し先の分だけを読む。失敗しても止まらず、`failures` に残して代わりの表示で描く。
- */
-export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Platform): Promise<LoadedAssets> {
+/** 指定したコマに見える素材だけを集める。関数の子を持つ `seq` でも、全体を走査せずそのコマだけを解く。 */
+async function collectAssetSourcesAtFrames<P>(
+  comp: Composition<P>,
+  props: P,
+  frameIndices: readonly number[],
+): Promise<AssetSourceUsage> {
+  const { durationInFrames } = compositionMeta(comp, props)
+  const images = new Set<string>()
+  const videos = new Set<string>()
+  const models = new Map<string, AssetInterval[]>()
+  const imageIntervals = new Map<string, AssetInterval[]>()
+  const videoIntervals = new Map<string, AssetInterval[]>()
+  if (durationInFrames <= 0) return { images, videos, models, imageIntervals, videoIntervals }
+  const frames = [...new Set(frameIndices.map((frame) => Math.floor(frame)).filter((frame) => frame >= 0 && frame < durationInFrames))].sort((a, b) => a - b)
+  const roots = renderTree(comp, props)
+
+  const collect = (nodes: readonly Node[], frame: number) => {
+    for (const node of nodes) {
+      if ('mask' in node && node.mask) collect([node.mask], frame)
+      if (node.type === 'image') {
+        images.add(node.src)
+        addInterval(imageIntervals, node.src, frame, frame)
+      } else if (node.type === 'video') {
+        videos.add(node.src)
+        addInterval(videoIntervals, node.src, frame, frame)
+      } else if (node.type === 'model') {
+        addInterval(models, node.src, frame, frame)
+      } else if (node.type === 'group') {
+        collect(node.children, frame)
+      }
+    }
+  }
+
+  let sliceStart = performance.now()
+  for (const frame of frames) {
+    collect(resolveNodes(roots, frame), frame)
+    if (performance.now() - sliceStart > SCAN_SLICE_MS) {
+      await yieldToHost()
+      sliceStart = performance.now()
+    }
+  }
+  return {
+    images,
+    videos,
+    models: mergeIntervals(models),
+    imageIntervals: mergeIntervals(imageIntervals),
+    videoIntervals: mergeIntervals(videoIntervals),
+  }
+}
+
+async function loadCollectedAssets<P>(
+  comp: Composition<P>,
+  props: P,
+  platform: Platform,
+  usage: AssetSourceUsage,
+): Promise<LoadedAssets> {
   const { fps } = compositionMeta(comp, props)
-  const { images, videos, models } = await collectAssetSources(comp, props)
+  const { images, videos, models } = usage
 
   const failures: AssetFailure[] = []
   const imageMap = new Map<string, ImageSource>()
@@ -412,6 +463,27 @@ export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Pl
       await Promise.all([...[...videoMap.values()].map((v) => v.dispose()), modelStore.dispose()])
     },
   }
+}
+
+/**
+ * 場面が使う画像とフォントと動画を読む。3D モデルはメモリを使いすぎないよう、この時点では読まず、
+ * `prepareModel` が呼ばれたコマと少し先の分だけを読む。失敗しても止まらず、`failures` に残して代わりの表示で描く。
+ */
+export async function loadAssets<P>(comp: Composition<P>, props: P, platform: Platform): Promise<LoadedAssets> {
+  return loadCollectedAssets(comp, props, platform, await collectAssetSources(comp, props))
+}
+
+/**
+ * 指定したコマに見える画像・フォント・動画だけを読む。全体の走査と、選んだコマに出ない素材の読み込みを省く、
+ * 少数のコマを描くときの入口。3D モデルは `loadAssets` と同じく描く直前に読む。
+ */
+export async function loadAssetsForFrames<P>(
+  comp: Composition<P>,
+  props: P,
+  frameIndices: readonly number[],
+  platform: Platform,
+): Promise<LoadedAssets> {
+  return loadCollectedAssets(comp, props, platform, await collectAssetSourcesAtFrames(comp, props, frameIndices))
 }
 
 /** コマ `localFrame`（区間の中では 0 始まり）に動画のどの時刻（秒）を出すか。 */

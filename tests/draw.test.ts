@@ -1,9 +1,9 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { composition, fitRect, gradientLine, group, image, linearGradient, path, rect, shrinkFactor, text } from '../src/index.ts'
+import { composition, drawFrame, effect, fitRect, gradientLine, group, image, linearGradient, path, prepareFrame, rect, shrinkFactor, text, video } from '../src/index.ts'
 import type { AssetStore, Composition } from '../src/index.ts'
-import { loadAssets, nodePlatform } from '../src/node.ts'
+import { createFrameCanvas, loadAssets, nodePlatform } from '../src/node.ts'
 import { noAssets, scan, shoot } from './helpers/pixels.ts'
 
 const FONT = fileURLToPath(new URL('./fixtures/XinemaTestSans-Black.ttf', import.meta.url))
@@ -41,6 +41,49 @@ test('per-frame filters and stable text reveal', () => {
   assert.equal(scan(reveal(0), isWhite).count, 0)
   assert.ok(scan(reveal(1), isWhite).count > 0)
   assert.equal(scan(reveal(1), isWhite).x0, scan(reveal(2), isWhite).x0)
+})
+
+test('drawFrame scale: 縮めた画布に論理座標の場面を写し、効果も縮めた画素で処理する', async () => {
+  const comp = one({
+    width: 100,
+    height: 100,
+    render: () => group([rect({ x: 20, y: 20, width: 40, height: 40, fill: '#ff0000' })], { blur: 4 }),
+  })
+  const { canvas, ctx } = createFrameCanvas(comp, {}, { scale: 0.5 })
+  assert.deepEqual([canvas.width, canvas.height], [50, 50])
+  drawFrame(ctx, comp, {}, 0, noAssets, { scale: 0.5 })
+  const data = new Uint8ClampedArray(canvas.data())
+  const shot = { width: 50, height: 50, data, px: (x: number, y: number) => {
+    const i = (y * 50 + x) * 4
+    return [data[i] as number, data[i + 1] as number, data[i + 2] as number, data[i + 3] as number] as [number, number, number, number]
+  } }
+  const red = scan(shot, isRed)
+  assert.ok(red.count > 100, `縮めた赤い面がある ${JSON.stringify(red)}`)
+  assert.ok(Math.abs((red.x0 + red.x1) / 2 - 19.5) <= 2 && Math.abs((red.y0 + red.y1) / 2 - 19.5) <= 2, JSON.stringify(red))
+
+  const effected = one({ width: 80, height: 60, background: '#c0c0c0', render: () => video('unused.mp4') })
+  let target: { width: number; height: number } | undefined
+  const store: AssetStore = {
+    image: () => undefined,
+    video: () => ({
+      width: 80,
+      height: 60,
+      seek: async (_seconds, t) => {
+        target = t
+      },
+      dispose: () => {},
+    }),
+  }
+  await prepareFrame(effected, {}, 0, store, { scale: 0.5 })
+  assert.deepEqual(target, { width: 40, height: 30 })
+
+  const vig = one({ width: 80, height: 60, background: '#c0c0c0', render: () => effect({ vignette: 1 }) })
+  const small = createFrameCanvas(vig, {}, { scale: 0.5 })
+  drawFrame(small.ctx, vig, {}, 0, noAssets, { scale: 0.5 })
+  const vd = new Uint8ClampedArray(small.canvas.data())
+  const vpx = (x: number, y: number) => vd[(y * small.canvas.width + x) * 4] as number
+  assert.ok(vpx(20, 15) > 150, `中央は明るい ${vpx(20, 15)}`)
+  assert.ok(vpx(1, 1) < 80, `角は暗い ${vpx(1, 1)}`)
 })
 
 test('fitRect: cover / contain / fill', () => {

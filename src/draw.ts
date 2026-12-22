@@ -130,7 +130,57 @@ function applyCommon(ctx: Canvas2D, c: Common, box: Box, anchor?: [number, numbe
   if (c.opacity !== undefined) ctx.globalAlpha *= c.opacity
 }
 
-type Env = { width: number; height: number; fps: number; frame: number; modelSlot: number; assets: AssetStore }
+type Env = {
+  width: number
+  height: number
+  fps: number
+  frame: number
+  modelSlot: number
+  assets: AssetStore
+  /** 出力画布に対する倍率。1 が本来の大きさ。 */
+  scale: number
+  /** 出力画布の大きさ（px）。オフスクリーンと効果はこの大きさで処理する。 */
+  pixelWidth: number
+  pixelHeight: number
+}
+
+/** `drawFrame` / `prepareFrame` の縮小描画。`scale` は出力画布の倍率（既定 1）。 */
+export type FrameDrawOptions = {
+  readonly scale?: number
+}
+
+function frameScale(options: FrameDrawOptions | undefined): number {
+  const scale = options?.scale ?? 1
+  if (!Number.isFinite(scale) || scale <= 0) throw new Error(`drawFrame: scale は正の数 (${scale})`)
+  return scale
+}
+
+function makeEnv<P>(comp: Composition<P>, props: P, frame: number, assets: AssetStore, scale: number): Env {
+  const { width, height, fps } = compositionMeta(comp, props)
+  return {
+    width,
+    height,
+    fps,
+    frame,
+    modelSlot: 0,
+    assets,
+    scale,
+    pixelWidth: Math.max(1, Math.round(width * scale)),
+    pixelHeight: Math.max(1, Math.round(height * scale)),
+  }
+}
+
+/** 縮小したオフスクリーンに、論理座標の場面を写す。 */
+function drawScaled(ctx: Canvas2D, env: Env, draw: () => void): void {
+  if (env.scale === 1) {
+    draw()
+    return
+  }
+  ctx.save()
+  ctx.scale(env.scale, env.scale)
+  draw()
+  ctx.restore()
+}
 
 function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: number | undefined; height?: number | undefined }, env: Env): Box {
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
@@ -305,7 +355,16 @@ function applyGrain(dest: CanvasRenderingContext2D, width: number, height: numbe
   dest.restore()
 }
 
-function applyBloom(dest: CanvasRenderingContext2D, source: HTMLCanvasElement, width: number, height: number, amount: number, radius: number) {
+function applyBloom(
+  dest: CanvasRenderingContext2D,
+  source: HTMLCanvasElement,
+  width: number,
+  height: number,
+  amount: number,
+  radius: number,
+  outputWidth = width,
+  outputHeight = height,
+) {
   const alpha = clamp01(amount)
   if (alpha <= 0) return
   const bw = Math.max(1, Math.round(width / 4))
@@ -320,7 +379,7 @@ function applyBloom(dest: CanvasRenderingContext2D, source: HTMLCanvasElement, w
   dest.globalCompositeOperation = 'screen'
   dest.globalAlpha *= alpha
   dest.filter = 'none'
-  dest.drawImage(small.canvas, 0, 0, width, height)
+  dest.drawImage(small.canvas, 0, 0, outputWidth, outputHeight)
   dest.restore()
 }
 
@@ -390,30 +449,53 @@ function drawEffect(ctx: Canvas2D, node: EffectNode, env: Env): void {
   if (!(blur > 0) && !(bloom > 0) && !(Math.abs(chroma) >= 0.5) && !(slices > 0.001) && !(grain > 0) && !(vignette > 0) && !(flash > 0.001)) {
     return
   }
-  const { width, height, frame, fps } = env
+  const { width, height, pixelWidth, pixelHeight, frame, fps, scale } = env
   const dest = ctx as unknown as CanvasRenderingContext2D
-  const target = opacity < 1 ? layerFor(ctx, width, height, 0) : dest
-  if (target !== dest) target.drawImage(dest.canvas, 0, 0)
+  if (scale === 1) {
+    const target = opacity < 1 ? layerFor(ctx, width, height, 0) : dest
+    if (target !== dest) target.drawImage(dest.canvas, 0, 0)
 
-  if (blur > 0) applyBlur(target, width, height, blur)
-  if (bloom > 0) applyBloom(target, target.canvas, width, height, bloom, bloomRadius)
-  if (Math.abs(chroma) >= 0.5) applyChroma(target, width, height, chroma, false)
-  if (slices > 0.001) applySlices(target, width, height, slices, frame)
+    if (blur > 0) applyBlur(target, width, height, blur)
+    if (bloom > 0) applyBloom(target, target.canvas, width, height, bloom, bloomRadius)
+    if (Math.abs(chroma) >= 0.5) applyChroma(target, width, height, chroma, false)
+    if (slices > 0.001) applySlices(target, width, height, slices, frame)
+    if (grain > 0) {
+      const tileIndex = Math.floor((frame * 24) / fps)
+      applyGrain(target, width, height, grain, tileIndex, false)
+    }
+    if (vignette > 0) applyVignette(target, width, height, vignette)
+    if (flash > 0.001) applyFlash(target, width, height, flash, flashColor)
+
+    if (target !== dest) {
+      dest.save()
+      dest.globalCompositeOperation = 'source-over'
+      dest.globalAlpha *= opacity
+      dest.filter = 'none'
+      dest.drawImage(target.canvas, 0, 0)
+      dest.restore()
+    }
+    return
+  }
+
+  const target = layerFor(ctx, pixelWidth, pixelHeight, 0)
+  target.drawImage(dest.canvas, 0, 0)
+  if (blur > 0) applyBlur(target, pixelWidth, pixelHeight, blur * scale)
+  if (bloom > 0) applyBloom(target, target.canvas, pixelWidth, pixelHeight, bloom, bloomRadius * scale)
+  if (Math.abs(chroma) >= 0.5) applyChroma(target, pixelWidth, pixelHeight, chroma * scale, false)
+  if (slices > 0.001) applySlices(target, pixelWidth, pixelHeight, slices, frame)
   if (grain > 0) {
     const tileIndex = Math.floor((frame * 24) / fps)
-    applyGrain(target, width, height, grain, tileIndex, false)
+    applyGrain(target, pixelWidth, pixelHeight, grain, tileIndex, false)
   }
-  if (vignette > 0) applyVignette(target, width, height, vignette)
-  if (flash > 0.001) applyFlash(target, width, height, flash, flashColor)
+  if (vignette > 0) applyVignette(target, pixelWidth, pixelHeight, vignette)
+  if (flash > 0.001) applyFlash(target, pixelWidth, pixelHeight, flash, flashColor)
 
-  if (target !== dest) {
-    dest.save()
-    dest.globalCompositeOperation = 'source-over'
-    dest.globalAlpha *= opacity
-    dest.filter = 'none'
-    dest.drawImage(target.canvas, 0, 0)
-    dest.restore()
-  }
+  dest.save()
+  dest.globalCompositeOperation = 'source-over'
+  dest.globalAlpha *= opacity
+  dest.filter = 'none'
+  dest.drawImage(target.canvas, 0, 0, width, height)
+  dest.restore()
 }
 
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
@@ -421,27 +503,27 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const { blur = 0, rgb = 0, grain = 0, glow = 0, blend, mask } = node
   if (!blur && !rgb && !grain && !glow && !blend && !mask) return drawContent(ctx, node, env)
 
-  const { width, height, frame } = env
-  const layer = layerFor(ctx, width, height)
-  drawContent(layer as unknown as Canvas2D, node, env)
+  const { width, height, pixelWidth, pixelHeight, frame, scale } = env
+  const layer = layerFor(ctx, pixelWidth, pixelHeight)
+  drawScaled(layer as unknown as Canvas2D, env, () => drawContent(layer as unknown as Canvas2D, node, env))
   if (mask) {
     // Draw the mask on its own layer, then keep (or, inverted, remove) the content where the mask has alpha.
-    const stencil = layerFor(ctx, width, height, 1)
-    drawNode(stencil as unknown as Canvas2D, mask, env)
+    const stencil = layerFor(ctx, pixelWidth, pixelHeight, 1)
+    drawScaled(stencil as unknown as Canvas2D, env, () => drawNode(stencil as unknown as Canvas2D, mask, env))
     layer.save()
     layer.globalCompositeOperation = node.maskInvert ? 'destination-out' : 'destination-in'
     layer.drawImage(stencil.canvas, 0, 0)
     layer.restore()
   }
-  if (rgb) applyChroma(layer, width, height, rgb, true)
-  if (grain > 0) applyGrain(layer, width, height, grain / 100, frame, true)
+  if (rgb) applyChroma(layer, pixelWidth, pixelHeight, rgb * scale, true)
+  if (grain > 0) applyGrain(layer, pixelWidth, pixelHeight, grain / 100, frame, true)
   const dest = ctx as unknown as CanvasRenderingContext2D
   dest.save()
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
-  if (blur > 0) dest.filter = `blur(${blur}px)`
-  dest.drawImage(layer.canvas, 0, 0)
+  if (blur > 0) dest.filter = `blur(${blur * scale}px)`
+  dest.drawImage(layer.canvas, 0, 0, width, height)
   dest.filter = 'none'
-  if (glow > 0) applyBloom(dest, layer.canvas, width, height, glow / 100, (blur + glow / 2) / 4)
+  if (glow > 0) applyBloom(dest, layer.canvas, pixelWidth, pixelHeight, glow / 100, ((blur + glow / 2) / 4) * scale, width, height)
   dest.restore()
 }
 
@@ -901,11 +983,14 @@ export function drawFrame<P>(
   props: P,
   frame: number,
   assets: AssetStore,
+  options?: FrameDrawOptions,
 ): void {
-  const { width, height, fps } = compositionMeta(comp, props)
-  const env: Env = { width, height, fps, frame, modelSlot: 0, assets }
+  const scale = frameScale(options)
+  const env = makeEnv(comp, props, frame, assets, scale)
+  const { width, height } = env
   const bg = comp.background ?? '#000000'
   ctx.save()
+  if (scale !== 1) ctx.scale(scale, scale)
   ctx.globalAlpha = 1
   ctx.shadowColor = 'transparent'
   ctx.fillStyle = paintOf(ctx, bg, { x: 0, y: 0, w: width, h: height })
@@ -923,9 +1008,9 @@ export async function prepareFrame<P>(
   props: P,
   frame: number,
   assets: AssetStore,
+  options?: FrameDrawOptions,
 ): Promise<void> {
-  const { width, height, fps } = compositionMeta(comp, props)
-  const env: Env = { width, height, fps, frame, modelSlot: 0, assets }
+  const env = makeEnv(comp, props, frame, assets, frameScale(options))
   const jobs: Promise<void>[] = []
   for (const node of resolveFrame(comp, props, frame)) collectPrepareJobs(node, env, jobs)
   await Promise.all(jobs)
@@ -941,13 +1026,13 @@ function collectPrepareJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): vo
     if (!src) return
     const box = boxOf(node, env)
     const t = videoTimeAt(node, node.at ?? 0, env.fps, src.duration)
-    jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }))
+    jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w * env.scale)), height: Math.max(1, Math.ceil(box.h * env.scale)) }))
     return
   }
   if (node.type !== 'model') return
   const slot = env.modelSlot++
   const box = boxOf(node, env)
-  const target = { width: Math.max(1, Math.ceil(box.w)), height: Math.max(1, Math.ceil(box.h)) }
+  const target = { width: Math.max(1, Math.ceil(box.w * env.scale)), height: Math.max(1, Math.ceil(box.h * env.scale)) }
   const time = modelTimeAt(node, node.at ?? 0, env.fps)
   jobs.push(
     (async () => {

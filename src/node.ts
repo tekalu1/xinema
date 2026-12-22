@@ -6,9 +6,9 @@ import { createCanvas, GlobalFonts, loadImage, Path2D } from '@napi-rs/canvas'
 import type { Composition, FontSpec } from './composition.ts'
 import { compositionMeta } from './composition.ts'
 import type { Platform, ImageSource, VideoSource } from './assets.ts'
-import { loadAssets } from './assets.ts'
+import { loadAssets, loadAssetsForFrames } from './assets.ts'
 import { loadVideoWithFfmpeg } from './video-node.ts'
-import type { Canvas2D } from './draw.ts'
+import type { Canvas2D, FrameDrawOptions } from './draw.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
 
 // `path` ノードの形は Path2D で解く。ブラウザーには標準であり、Node には無いので Skia のものを同じ名前で使えるようにする。
@@ -66,15 +66,18 @@ export const nodePlatform: Platform = {
 }
 
 /** コマ用の canvas を作る（Skia）。`canvas.data()` で生の画素（RGBA）を取り出せる。 */
-export function createFrameCanvas<P>(comp: Composition<P>, props: P) {
+export function createFrameCanvas<P>(comp: Composition<P>, props: P, options?: FrameDrawOptions) {
   const { width, height } = compositionMeta(comp, props)
-  const canvas = createCanvas(width, height)
+  const scale = options?.scale ?? 1
+  if (!Number.isFinite(scale) || scale <= 0) throw new Error(`createFrameCanvas: scale は正の数 (${scale})`)
+  const canvas = createCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)))
   return { canvas, ctx: canvas.getContext('2d') as unknown as Canvas2D }
 }
 
 export { mixAudio, renderAudio, sampleAt } from './export-audio.ts'
 export type { MixedAudio, MixOptions, RenderAudioOptions } from './export-audio.ts'
 
-export { loadAssets, drawFrame, prepareFrame }
+export { loadAssets, loadAssetsForFrames, drawFrame, prepareFrame }
+export type { FrameDrawOptions }
 export { renderVideo, joinChunks } from './export.ts'
 export type { RenderVideoOptions, JoinChunksOptions, Encoder } from './export.ts'
