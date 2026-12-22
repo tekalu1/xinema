@@ -270,6 +270,22 @@ describe('mixAudio / renderAudio（Node・ffmpeg）', { skip: ffmpegSkip }, () =
     assert.ok((stream.bitRate ?? 0) > 240_000, `bitrate ${stream.bitRate}`)
   })
 
+  test('renderAudio: 0.1 秒の音と完全な無音でも書き出せる', async () => {
+    const short = join(dir, 'short-tone.wav')
+    makeSine(short, { seconds: 0.1, sampleRate: SR, frequency: 440, amplitude: 0.5 })
+    const shortOut = join(dir, 'short-tone.m4a')
+    await renderAudio(scene(() => sound(short) as never, { duration: 3 }), none, { out: shortOut, sampleRate: SR })
+    const shortInfo = audioStreamInfo(shortOut)
+    assert.equal(shortInfo.codecName, 'aac')
+    assert.ok((shortInfo.duration ?? 0) > 0)
+
+    const silentOut = join(dir, 'silent.m4a')
+    await renderAudio(scene(() => rect({ fill: '#000' }) as never, { duration: 30 }), none, { out: silentOut, sampleRate: SR })
+    const silentInfo = audioStreamInfo(silentOut)
+    assert.equal(silentInfo.codecName, 'aac')
+    assert.ok(Math.abs((silentInfo.duration ?? 0) - 1) < 0.1, `silent duration ${silentInfo.duration}`)
+  })
+
   test('読めない音は書き出しを止める（黙って無音にしない）', async () => {
     await assert.rejects(mixAudio(scene(() => sound(join(dir, 'ない.wav')) as never), none, { sampleRate: SR }), /ffmpeg/)
   })

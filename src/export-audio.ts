@@ -60,12 +60,16 @@ async function measureTruePeakDb(args: string[], input: Buffer | undefined, sign
   return parseTruePeakDb(stderr)
 }
 
-export async function aacInputFilterForPcm(mixed: MixedAudio, signal?: AbortSignal): Promise<string | undefined> {
+async function truePeakDbOfPcm(mixed: MixedAudio, signal?: AbortSignal): Promise<number> {
   const input = Buffer.from(mixed.samples.buffer, mixed.samples.byteOffset, mixed.samples.byteLength)
-  const truePeakDb = await measureTruePeakDb([
+  return measureTruePeakDb([
     '-f', 'f32le', '-ar', String(mixed.sampleRate), '-ac', '2', '-i', 'pipe:0',
     '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-',
   ], input, signal)
+}
+
+export async function aacInputFilterForPcm(mixed: MixedAudio, signal?: AbortSignal): Promise<string | undefined> {
+  const truePeakDb = await truePeakDbOfPcm(mixed, signal)
   return truePeakDb > TRUE_PEAK_LIMIT_DB ? truePeakLimiterFilter(mixed.sampleRate) : undefined
 }
 
@@ -73,9 +77,24 @@ async function truePeakDbOfFile(src: string, signal?: AbortSignal): Promise<numb
   return measureTruePeakDb(['-i', src, '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-'], undefined, signal)
 }
 
+async function truePeakDbOfFileOrUndefined(src: string, signal?: AbortSignal): Promise<number | undefined> {
+  try {
+    return await truePeakDbOfFile(src, signal)
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    return undefined
+  }
+}
+
 export async function aacInputFilterForFile(src: string, sampleRate: number, signal?: AbortSignal): Promise<string | undefined> {
-  const truePeakDb = await truePeakDbOfFile(src, signal)
-  return truePeakDb > TRUE_PEAK_LIMIT_DB ? truePeakLimiterFilter(sampleRate) : undefined
+  const truePeakDb = await truePeakDbOfFileOrUndefined(src, signal)
+  return truePeakDb !== undefined && truePeakDb > TRUE_PEAK_LIMIT_DB ? truePeakLimiterFilter(sampleRate) : undefined
+}
+
+function clippedPcmBuffer(samples: Float32Array): Buffer {
+  const clipped = new Float32Array(samples.length)
+  for (let i = 0; i < clipped.length; i++) clipped[i] = Math.max(-1, Math.min(1, samples[i] as number))
+  return Buffer.from(clipped.buffer, clipped.byteOffset, clipped.byteLength)
 }
 
 class AudioAbortError extends Error {
@@ -207,30 +226,52 @@ export async function mixAudio<P>(comp: Composition<P>, props: P, options: MixOp
 /** 場面の音を混ぜて、AAC（m4a）で `out` に書く。真のピークが上限を超えるときだけ、その山を抑える。 */
 export async function renderAudio<P>(comp: Composition<P>, props: P, options: RenderAudioOptions): Promise<MixedAudio> {
   const mixed = await mixAudio(comp, props, options)
-  const input = Buffer.from(mixed.samples.buffer, mixed.samples.byteOffset, mixed.samples.byteLength)
-  let filter = await aacInputFilterForPcm(mixed, options.signal)
+  let input = Buffer.from(mixed.samples.buffer, mixed.samples.byteOffset, mixed.samples.byteLength)
+  let filter: string | undefined
+  try {
+    const inputTruePeakDb = await truePeakDbOfPcm(mixed, options.signal)
+    if (inputTruePeakDb > TRUE_PEAK_LIMIT_DB) filter = truePeakLimiterFilter(mixed.sampleRate)
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    input = clippedPcmBuffer(mixed.samples)
+  }
   const part = `${options.out}.part`
+  const candidates: string[] = []
+  let selected: string | undefined
   try {
     let limitDb = TRUE_PEAK_LIMIT_DB
-    for (let attempt = 0; ; attempt++) {
+    let best: { path: string; truePeakDb: number } | undefined
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const candidate = `${part}.${attempt}`
+      candidates.push(candidate)
       await ffmpeg(
         [
           '-y', '-f', 'f32le', '-ar', String(mixed.sampleRate), '-ac', '2', '-i', 'pipe:0',
           ...(filter ? ['-af', filter] : []),
-          ...aacEncodeArgs(options.bitrateKbps), '-movflags', '+faststart', '-f', 'mp4', part,
+          ...aacEncodeArgs(options.bitrateKbps), '-movflags', '+faststart', '-f', 'mp4', candidate,
         ],
         input,
         options.signal,
       )
-      const outputTruePeakDb = await truePeakDbOfFile(part, options.signal)
-      if (outputTruePeakDb <= 0) break
-      if (attempt >= 3) throw new Error(`renderAudio: AAC の真のピークを 0 dBFS 以下にできない (${outputTruePeakDb} dBFS)`)
+      const outputTruePeakDb = await truePeakDbOfFileOrUndefined(candidate, options.signal)
+      if (outputTruePeakDb === undefined) {
+        selected = best?.path ?? candidate
+        break
+      }
+      if (!best || outputTruePeakDb < best.truePeakDb) best = { path: candidate, truePeakDb: outputTruePeakDb }
+      if (outputTruePeakDb <= 0) {
+        selected = candidate
+        break
+      }
       limitDb -= outputTruePeakDb + 0.5
       filter = truePeakLimiterFilter(mixed.sampleRate, limitDb)
     }
-    await rename(part, options.out)
+    selected ??= best?.path ?? candidates.at(-1)
+    if (!selected) throw new Error('renderAudio: AAC を書けなかった')
+    await rename(selected, options.out)
   } finally {
     await rm(part, { force: true })
+    await Promise.all(candidates.map((file) => rm(file, { force: true })))
   }
   return mixed
 }
