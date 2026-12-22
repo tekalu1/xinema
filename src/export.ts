@@ -10,7 +10,7 @@ import { nodePlatform, createFrameCanvas } from './node.ts'
 import type { LoadedAssets, Platform } from './assets.ts'
 import { loadAssets } from './assets.ts'
 import { audioTracks } from './audio.ts'
-import { renderAudio } from './export-audio.ts'
+import { aacEncodeArgs, aacInputFilterForFile, renderAudio } from './export-audio.ts'
 import { ffprobeJson, head } from './ffprobe.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
 
@@ -66,6 +66,20 @@ function encoderArgs(kind: 'nvenc' | 'x264'): string[] {
   return kind === 'nvenc' ? ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '19'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18']
 }
 
+async function probeAudioInfo(file: string): Promise<{ codecName?: string; sampleRate?: number; duration?: number }> {
+  const parsed = await ffprobeJson<{ streams?: { codec_name?: string; sample_rate?: string; duration?: string }[] }>(file, [
+    '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,sample_rate,duration',
+  ])
+  const stream = parsed.streams?.[0]
+  const sampleRate = Number(stream?.sample_rate)
+  const duration = Number(stream?.duration)
+  return {
+    codecName: stream?.codec_name,
+    sampleRate: Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : undefined,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
+  }
+}
+
 /** コマ `from` から `to` の手前までを描いて `out`（mp4）に書き出す。 */
 export async function renderVideo<P>(comp: Composition<P>, props: P, opts: RenderVideoOptions): Promise<void> {
   const { width, height, fps, durationInFrames } = compositionMeta(comp, props)
@@ -116,8 +130,12 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
     if (opts.signal?.aborted) throw new RenderAbortError()
 
     let audioPath: string | undefined
+    let externalAudioFilter: string | undefined
     if (typeof opts.audio === 'string') {
       audioPath = opts.audio
+      const info = await probeAudioInfo(opts.audio)
+      if (!info.sampleRate) throw new Error(`renderVideo: 音のサンプルレートを読めない (${opts.audio})`)
+      externalAudioFilter = await Promise.race([aacInputFilterForFile(opts.audio, info.sampleRate, opts.signal), aborted])
     } else if (opts.audio !== false && !opts.range && audioTracks(comp, props).length > 0) {
       audioTmp = join(dirname(opts.out), `.xinema-${process.pid}-${Math.random().toString(36).slice(2)}.m4a`)
       await Promise.race([renderAudio(comp, props, { out: audioTmp, signal: opts.signal }), aborted])
@@ -141,7 +159,15 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
       '-i',
       '-',
     ]
-    if (audioPath) args.push('-i', audioPath, '-af', `apad=whole_dur=${total / fps}`, '-c:a', 'aac', '-t', String(total / fps))
+    if (audioPath) {
+      args.push('-i', audioPath)
+      if (audioPath === audioTmp) {
+        args.push('-c:a', 'copy', '-t', String(total / fps))
+      } else {
+        const filters = [...(externalAudioFilter ? [externalAudioFilter] : []), `apad=whole_dur=${total / fps}`]
+        args.push('-af', filters.join(','), ...aacEncodeArgs(), '-t', String(total / fps))
+      }
+    }
     args.push(...encoderArgs(kind), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmp)
 
     const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
@@ -253,14 +279,23 @@ export async function joinChunks(files: readonly string[], out: string, opts: Jo
       await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', videoInput])
     }
     const dur = await probeVideoDuration(videoInput)
+    const audioInfo = await probeAudioInfo(opts.audio!)
+    const copyAudio = audioInfo.codecName === 'aac' && audioInfo.duration !== undefined && audioInfo.duration >= dur - 0.03
+    const audioArgs = copyAudio
+      ? ['-c:a', 'copy']
+      : await (async () => {
+          if (!audioInfo.sampleRate) throw new Error(`joinChunks: 音のサンプルレートを読めない (${opts.audio})`)
+          const limiter = await aacInputFilterForFile(opts.audio!, audioInfo.sampleRate)
+          const filters = [...(limiter ? [limiter] : []), `apad=whole_dur=${dur}`]
+          return ['-af', filters.join(','), ...aacEncodeArgs()]
+        })()
     await runFfmpeg([
       '-i', videoInput,
       '-i', opts.audio!,
       '-map', '0:v:0',
       '-map', '1:a:0',
       '-c:v', 'copy',
-      '-af', `apad=whole_dur=${dur}`,
-      '-c:a', 'aac',
+      ...audioArgs,
       '-t', String(dur),
       '-movflags', '+faststart',
       tmp,

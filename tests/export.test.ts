@@ -7,11 +7,12 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { composition, rect, text, seq, image, sound, video } from '../src/index.ts'
-import { loadAssets, nodePlatform, prepareFrame, renderVideo, joinChunks } from '../src/node.ts'
+import { loadAssets, nodePlatform, prepareFrame, renderAudio, renderVideo, joinChunks } from '../src/node.ts'
 import { activeFfmpegProcesses } from '../src/video-node.ts'
 import { createServer } from 'node:http'
 import { shoot } from './helpers/pixels.ts'
 import { isBlue, isGreen, isRed, makeColorVideo } from './helpers/video.ts'
+import { audioPacketSizes, audioStreamInfo } from './helpers/audio.ts'
 
 const haveFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0 && spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0
 const t = (name: string, fn: () => Promise<void>) => test(name, { skip: !haveFfmpeg && 'ffmpeg が無い' }, fn)
@@ -34,8 +35,8 @@ function smallComp() {
 }
 
 function probe(file: string) {
-  const json = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=index,codec_type,width,height,nb_frames,duration', '-show_entries', 'format=duration', '-of', 'json', file], { encoding: 'utf8' })
-  return JSON.parse(json) as { streams: { codec_type: string; width?: number; height?: number; nb_frames?: string; duration?: string }[]; format: { duration: string } }
+  const json = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=index,codec_type,width,height,nb_frames,duration,bit_rate', '-show_entries', 'format=duration', '-of', 'json', file], { encoding: 'utf8' })
+  return JSON.parse(json) as { streams: { codec_type: string; width?: number; height?: number; nb_frames?: string; duration?: string; bit_rate?: string }[]; format: { duration: string } }
 }
 
 function videoInfo(file: string) {
@@ -326,6 +327,36 @@ t('range 2 つ → joinChunks(..., { audio }) が一括とコマ数・長さで�
     assert.ok(Math.abs(b.duration - a.duration) <= 1 / FPS, `duration ${b.duration} vs ${a.duration}`)
     assert.ok(Math.abs(Number(bAudios[0]?.duration) - DUR / FPS) <= 1 / FPS, `audio duration ${bAudios[0]?.duration}`)
     assert.equal(readdirSync(dir).filter((n) => n.startsWith('.xinema-')).length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('renderAudio の AAC は renderVideo・joinChunks で再圧縮しない', async () => {
+  const dir = tmpdirPath()
+  try {
+    const wav = join(dir, 'tone.wav')
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `sine=frequency=440:duration=${DUR / FPS}`, wav])
+    const comp = composition({ width: 160, height: 90, fps: FPS, duration: DUR, background: '#101828', render: () => [rect({ fill: '#182230', width: 160, height: 90 }), sound(wav)] })
+    const audio = join(dir, 'mixed.m4a')
+    await renderAudio(comp, {}, { out: audio })
+    const before = audioStreamInfo(audio)
+    const beforePackets = audioPacketSizes(audio)
+
+    const whole = join(dir, 'whole-copy.mp4')
+    await renderVideo(comp, {}, { out: whole, encoder: 'x264' })
+    assert.equal(audioStreamInfo(whole).codecName, before.codecName)
+    assert.deepEqual(audioPacketSizes(whole), beforePackets)
+
+    const c1 = join(dir, 'copy-c1.mp4')
+    const c2 = join(dir, 'copy-c2.mp4')
+    const joined = join(dir, 'joined-copy.mp4')
+    await renderVideo(comp, {}, { out: c1, encoder: 'x264', range: [0, 20] })
+    await renderVideo(comp, {}, { out: c2, encoder: 'x264', range: [20, DUR] })
+    await joinChunks([c1, c2], joined, { audio })
+    assert.deepEqual(audioPacketSizes(joined), beforePackets)
+    const joinedAudio = audioStreamInfo(joined)
+    assert.ok(Math.abs((joinedAudio.duration ?? 0) - DUR / FPS) <= 1 / FPS, `joined audio duration ${joinedAudio.duration}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
