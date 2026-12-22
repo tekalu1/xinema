@@ -18,6 +18,8 @@ export type AudioTrack = {
   readonly playbackRate: number
   /** 「鳴り始めから数えたコマ」→ 倍率（0 以上）。コマの間は直線でつなぐ。 */
   readonly volume: (frame: number) => number
+  /** 「鳴り始めから数えたコマ」→ 左右の位置（-1〜1）。無ければ元の左右のまま。 */
+  readonly pan?: (frame: number) => number
 }
 
 function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
@@ -25,7 +27,8 @@ function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
   const volume = typeof v === 'function' ? v : () => v
   const [ts, te] = node.trim ?? [0]
   const trim = te === undefined || !Number.isFinite(te) ? { start: ts } : { start: ts, end: te }
-  return { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, playbackRate: 1, volume }
+  const track = { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, playbackRate: 1, volume }
+  return node.pan ? { ...track, pan: node.pan } : track
 }
 
 function trackOfVideo(node: VideoNode, start: number, end: number): AudioTrack {
@@ -87,6 +90,18 @@ export function volumeSamples(track: AudioTrack, count: number): Float32Array {
   for (let k = 0; k <= count; k++) {
     const g = track.volume(k)
     out[k] = Number.isFinite(g) && g > 0 ? g : 0
+  }
+  return out
+}
+
+/** 左右の位置を `volumeSamples` と同じコマの並びにする。-1〜1 に丸め、数でない値は中央にする。`pan` が無ければ undefined。 */
+export function panSamples(track: AudioTrack, count: number): Float32Array | undefined {
+  const { pan } = track
+  if (!pan) return undefined
+  const out = new Float32Array(count + 1)
+  for (let k = 0; k <= count; k++) {
+    const p = pan(k)
+    out[k] = Number.isFinite(p) ? Math.max(-1, Math.min(1, p)) : 0
   }
   return out
 }

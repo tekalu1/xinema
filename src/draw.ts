@@ -47,18 +47,22 @@ export interface Canvas2D {
 
 type Box = { x: number; y: number; w: number; h: number }
 
-/** `cover`・`contain`・`fill` で、素材を枠のどこにどの大きさで置くか。枠の中心に置く。 */
+/** `cover`・`contain`・`fill` で、素材を枠のどこにどの大きさで置くか。既定は枠の中心で、`focus` で寄せる。 */
 export function fitRect(
   fit: 'cover' | 'contain' | 'fill',
   srcW: number,
   srcH: number,
   box: Box,
+  focus: readonly [number, number] = [0.5, 0.5],
 ): Box {
   if (fit === 'fill') return { ...box }
   const k = fit === 'cover' ? Math.max(box.w / srcW, box.h / srcH) : Math.min(box.w / srcW, box.h / srcH)
   const w = srcW * k
   const h = srcH * k
-  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }
+  // 中央に置いてから寄せる（中央のときは足す値が 0 で、位置の計算は丸めまで変わらない）。
+  const x = box.x + (box.w - w) / 2 + (box.w - w) * (focus[0] - 0.5)
+  const y = box.y + (box.h - h) / 2 + (box.h - h) * (focus[1] - 0.5)
+  return { x, y, w, h }
 }
 
 /** CSS の linear-gradient と同じ向きで、枠いっぱいの線を決める。 */
@@ -732,7 +736,7 @@ function drawImageNode(ctx: Canvas2D, n: ImageNode, env: Env) {
   ctx.clip()
   const img = env.assets.image(n.src)
   if (img) {
-    const r = fitRect(n.fit ?? 'cover', img.width, img.height, box)
+    const r = fitRect(n.fit ?? 'cover', img.width, img.height, box, n.focus)
     ctx.drawImage(img as never, r.x, r.y, r.w, r.h)
   } else {
     drawPlaceholder(ctx, box, n.alt)
@@ -765,7 +769,7 @@ function drawVideoNode(ctx: Canvas2D, n: VideoNode, env: Env) {
   const src = env.assets.video(n.src)
   const frame = src?.image
   if (src && frame) {
-    const r = fitRect(n.fit ?? 'cover', src.width, src.height, box)
+    const r = fitRect(n.fit ?? 'cover', src.width, src.height, box, n.focus)
     ctx.drawImage(frame as never, r.x, r.y, r.w, r.h)
   } else {
     drawPlaceholder(ctx, box, n.alt)

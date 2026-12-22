@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { rename, rm } from 'node:fs/promises'
 import type { AudioTrack } from './audio.ts'
-import { audioTracks, volumeSamples } from './audio.ts'
+import { audioTracks, panSamples, volumeSamples } from './audio.ts'
 import type { Composition } from './composition.ts'
 import { compositionMeta } from './composition.ts'
 import { probeAudioChannels } from './ffprobe.ts'
@@ -112,6 +112,7 @@ export async function mixAudio<P>(comp: Composition<P>, props: P, options: MixOp
     const frames = pcm.length / 2
     if (frames === 0) continue
     const gains = volumeSamples(track, Math.ceil(track.duration) + 1)
+    const pans = panSamples(track, Math.ceil(track.duration) + 1)
     const perSample = fps / sampleRate
     const rate = track.playbackRate
     for (let g = lo; g < hi; g++) {
@@ -137,6 +138,18 @@ export async function mixAudio<P>(comp: Composition<P>, props: P, options: MixOp
       const k = Math.floor(p)
       const frac = p - k
       const gain = (gains[k] as number) * (1 - frac) + (gains[k + 1] as number) * frac
+      if (pans) {
+        // Web Audio の StereoPannerNode（ステレオ入力）と同じ計算
+        const balance = (pans[k] as number) * (1 - frac) + (pans[k + 1] as number) * frac
+        const angle = (Math.abs(balance) * Math.PI) / 2
+        if (balance < 0) {
+          l += r * Math.sin(angle)
+          r *= Math.cos(angle)
+        } else {
+          r += l * Math.sin(angle)
+          l *= Math.cos(angle)
+        }
+      }
       const o = (g - s0) * 2
       mix[o] = (mix[o] as number) + l * gain
       mix[o + 1] = (mix[o + 1] as number) + r * gain

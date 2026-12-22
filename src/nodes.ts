@@ -42,7 +42,7 @@ export type BlendMode =
 export type Common = {
   /** 下の絵への重ね方（そのものを 1 枚に畳んでから重ねる）。省くと普通に重ねる。 */
   blend?: BlendMode
-  /** この形のアルファで、そのもの（子を含む）を切り抜く。`seq` は使えない。マスクの座標・変形はそのものと同じ空間。 */
+  /** この形のアルファで、そのもの（子を含む）を切り抜く。`seq` は使えない。マスクは親の座標で描き、そのもの自身の translate・scale・rotate・opacity は掛からない（親の group の分は両方に掛かる）。 */
   mask?: MaskNode
   /** true なら、マスクの外側だけを残す。 */
   maskInvert?: boolean
@@ -107,6 +107,11 @@ export type ImageNode = {
   readonly height?: number
   /** 枠への収め方。既定は cover（はみ出る分は枠で切る）。 */
   readonly fit?: ImageFit
+  /**
+   * 枠と絵の大きさが違うとき（cover のはみ出し・contain の余り）の寄せ方 [x, y]。
+   * 0 は絵の左・上を枠に合わせ、1 は右・下を合わせる。既定は [0.5, 0.5]（中央）。
+   */
+  readonly focus?: readonly [number, number]
   /** 読み込みに失敗したとき、代わりの枠に出す文字。 */
   readonly alt?: string
 } & Common
@@ -250,6 +255,8 @@ export type VideoNode = {
   readonly height?: number
   /** 枠への収め方。既定は cover（はみ出る分は枠で切る）。 */
   readonly fit?: VideoFit
+  /** 枠への寄せ方 [x, y]。`ImageNode.focus` と同じ。 */
+  readonly focus?: readonly [number, number]
   /** 動画のうち使う区間 [始めの秒, 終わりの秒]。終わりは省くと動画の終わりまで。 */
   readonly trim?: readonly [number, number?]
   /** 区間の終わりに来たら始めに戻る。 */
@@ -293,6 +300,11 @@ export type SoundNode = {
   readonly trim?: readonly [startSeconds: number, endSeconds?: number]
   /** true なら、使う範囲を区間の終わりまで繰り返す。 */
   readonly loop?: boolean
+  /**
+   * 「鳴り始めから数えたコマ」→ 左右の位置（-1 が左、0 が中央、1 が右）。コマの間は直線でつなぐ。
+   * 省くと元の左右のまま。Web Audio の `StereoPannerNode` と同じ計算（モノラルは左右に広げてから）。
+   */
+  readonly pan?: (frame: number) => number
 }
 
 /**

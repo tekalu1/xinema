@@ -4,6 +4,8 @@ import type { Platform, ImageSource, VideoSource } from './assets.ts'
 
 /** seeked のあとに rVFC（絵が出た合図）を待つ上限（ミリ秒）。 */
 const RVFC_WAIT_MS = 100
+/** 動画の情報（loadedmetadata）を待つ上限（ミリ秒）。待ち続けると最初のコマがいつまでも出ない。 */
+const METADATA_WAIT_MS = 8000
 
 const abortError = () => Object.assign(new Error('読み込みを中断した'), { name: 'AbortError' })
 
@@ -59,9 +61,11 @@ class BrowserVideoSource implements VideoSource {
       el.load()
       el.remove()
     }
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await withAbort(
         new Promise<void>((ok, fail) => {
+          timer = setTimeout(() => fail(new Error(`動画の情報が読めない: ${src}`)), METADATA_WAIT_MS)
           el.addEventListener('loadedmetadata', () => ok(), { once: true })
           el.addEventListener('error', () => fail(new Error(`動画を読めない: ${src}`)), { once: true })
         }),
@@ -70,6 +74,8 @@ class BrowserVideoSource implements VideoSource {
     } catch (e) {
       stop()
       throw e
+    } finally {
+      clearTimeout(timer)
     }
     return new BrowserVideoSource(el)
   }

@@ -58,6 +58,7 @@ describe('audioTracks（置き方）', () => {
     assert.equal(b?.start, 50)
     assert.equal(b?.volume(5), 0.5) // 区間の始まりでなく、音の鳴り始め（コマ 50）から数える
     assert.equal(b?.volume(50), 1)
+    assert.equal(a?.pan, undefined)
     assert.deepEqual(b?.trim, { start: 1, end: 3 })
     assert.equal(b?.loop, true)
   })
@@ -299,5 +300,33 @@ describe('mixAudio / renderAudio（Node・ffmpeg）', { skip: ffmpegSkip }, () =
     )
     assert.ok(peak(slow.samples, Math.round(0.05 * SR), Math.round(0.55 * SR)) > 0.45)
     assert.ok(peak(slow.samples, Math.round(0.65 * SR), Math.round(1.4 * SR)) < 0.01)
+  })
+})
+
+describe('pan（左右）の書き出し', { skip: ffmpegSkip }, () => {
+  test('左右の位置は Web Audio の StereoPannerNode と同じ計算で混ぜ、-1〜1 に丸める', async () => {
+    const temp = await tempDir()
+    try {
+      const src = join(temp.dir, 'dc.wav')
+      // 左右とも 0.25 の一定の値
+      makeConstant(src, { seconds: 1, sampleRate: 48000, value: 0.25 })
+      const mixed = async (pan?: (f: number) => number) => {
+        const comp = composition({ width: 8, height: 8, fps: 30, duration: 30, render: () => sound(src, pan ? { pan } : {}) })
+        const { samples } = await mixAudio(comp, none, {})
+        return [samples[2000] as number, samples[2001] as number] as const
+      }
+      const close = (got: readonly [number, number], want: readonly [number, number]) => {
+        for (const c of [0, 1] as const) assert.ok(Math.abs(got[c] - want[c]) < 1e-4, `${got} が ${want} でない`)
+      }
+      close(await mixed(), [0.25, 0.25])
+      close(await mixed(() => 0), [0.25, 0.25])
+      close(await mixed(() => -1), [0.5, 0])
+      close(await mixed(() => 1), [0, 0.5])
+      close(await mixed(() => 5), [0, 0.5])
+      close(await mixed(() => Number.NaN), [0.25, 0.25])
+      close(await mixed(() => 0.5), [0.25 * Math.SQRT1_2, 0.25 * (1 + Math.SQRT1_2)])
+    } finally {
+      await temp.cleanup()
+    }
   })
 })
