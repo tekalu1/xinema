@@ -187,7 +187,8 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
 }
 
 // Reuse transparent layers per destination, including nested groups.
-// Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom.
+// Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom,
+// 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4.
 const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 
@@ -272,16 +273,21 @@ function grainTilesFor(ctx: Canvas2D, width: number, height: number): HTMLCanvas
 }
 
 /**
- * 縮小描画の粒。原寸で重ねる絵（粒を `fullWidth` × `fullHeight` へ伸ばしたもの）を、出力の大きさへ縮めて作る。
- * 半分ずつ縮めて画素の平均を保つので、原寸で描いてから縮めた絵と同じ強さに見える。
+ * 重ねる大きさの粒。原寸で重ねる絵は、半分の大きさの粒を `fullWidth` × `fullHeight` へ伸ばしたもの。
+ * 縮小描画では、それを出力の大きさへ縮める（半分ずつ縮めて画素の平均を保つので、原寸で描いてから縮めた絵と同じ強さに見える）。
+ *
+ * 文書を持たない canvas（Node の Skia）は拡大が重いので、原寸でも伸ばした絵を 1 回だけ作って 1:1 で重ねる。
+ * 文書の canvas（ブラウザー、GPU）は拡大がほぼただで、原寸の絵を持つほうが遅いので、原寸では半分の粒をそのまま返す。
  */
 function scaledGrainTilesFor(ctx: Canvas2D, fullWidth: number, fullHeight: number, width: number, height: number): HTMLCanvasElement[] {
-  const tiles = grainTilesFor(ctx, fullWidth, fullHeight)
-  if (width === fullWidth && height === fullHeight) return tiles
-  const map = grainCache.get(cacheOwner(ctx))!
+  const full = width === fullWidth && height === fullHeight
+  if (full && (ctx as unknown as CanvasRenderingContext2D).canvas.ownerDocument) return grainTilesFor(ctx, fullWidth, fullHeight)
+  const owner = cacheOwner(ctx)
   const key = `${fullWidth}x${fullHeight}>${width}x${height}`
-  const hit = map.get(key)
+  const hit = grainCache.get(owner)?.get(key)
   if (hit) return hit
+  const tiles = grainTilesFor(ctx, fullWidth, fullHeight)
+  const map = grainCache.get(owner)!
   if (map.size >= MAX_STATIC_CACHE) map.delete(map.keys().next().value as string)
   const resize = (source: HTMLCanvasElement, w: number, h: number) => {
     const x = createOffscreen(ctx, w, h)
@@ -291,7 +297,7 @@ function scaledGrainTilesFor(ctx: Canvas2D, fullWidth: number, fullHeight: numbe
   const scaled = tiles.map((tile) => {
     let image = resize(tile, fullWidth, fullHeight)
     while (image.width > width * 2 && image.height > height * 2) image = resize(image, Math.ceil(image.width / 2), Math.ceil(image.height / 2))
-    return resize(image, width, height)
+    return image.width === width && image.height === height ? image : resize(image, width, height)
   })
   map.set(key, scaled)
   return scaled
@@ -457,15 +463,37 @@ function applyFlash(dest: CanvasRenderingContext2D, width: number, height: numbe
   dest.restore()
 }
 
+/**
+ * 画面全体のぼかし。全解像度の `filter` は重いので、半径が大きいときは縮めた層で掛けて引き伸ばす
+ * （半径 4px 以上は 1/2、16px 以上は 1/4。ぼけた絵なので見え方はほぼ変わらない）。
+ */
 function applyBlur(dest: CanvasRenderingContext2D, width: number, height: number, radius: number) {
   if (!(radius > 0)) return
-  const src = layerFor(dest as unknown as Canvas2D, width, height, 2)
-  src.drawImage(dest.canvas, 0, 0)
+  const key = dest as unknown as Canvas2D
+  const step = radius >= 16 ? 4 : radius >= 4 ? 2 : 1
+  let source: HTMLCanvasElement = dest.canvas
+  let w = width
+  let h = height
+  // 半分ずつ縮める（一度に 1/4 へ縮めると画素を飛ばして、動く絵がちらつく）。
+  for (let done = 2; done < step; done *= 2) {
+    w = Math.max(1, Math.round(w / 2))
+    h = Math.max(1, Math.round(h / 2))
+    const half = layerFor(key, w, h, 6)
+    half.drawImage(source, 0, 0, w, h)
+    source = half.canvas
+  }
+  if (step > 1) {
+    w = Math.max(1, Math.round(w / 2))
+    h = Math.max(1, Math.round(h / 2))
+  }
+  const layer = layerFor(key, w, h, step > 1 ? 5 : 2)
+  if (step > 1) layer.filter = `blur(${radius / step}px)`
+  layer.drawImage(source, 0, 0, w, h)
   dest.save()
   dest.globalCompositeOperation = 'source-over'
   dest.globalAlpha = 1
-  dest.filter = `blur(${radius}px)`
-  dest.drawImage(src.canvas, 0, 0)
+  dest.filter = step > 1 ? 'none' : `blur(${radius}px)`
+  dest.drawImage(layer.canvas, 0, 0, width, height)
   dest.restore()
 }
 

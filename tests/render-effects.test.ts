@@ -2,6 +2,7 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
+import { createCanvas, ImageData } from '@napi-rs/canvas'
 import { composition, compositionFonts, effect, group, linearGradient, rect, text } from '../src/index.ts'
 import type { AssetStore, FontSpec } from '../src/index.ts'
 import { loadAssets, nodePlatform } from '../src/node.ts'
@@ -191,6 +192,37 @@ test('EffectNode: vignette・bloom・grain・chroma・slices・flash・blur が�
   assert.deepEqual(op0.px(20, 20), [0x20, 0x40, 0x60, 255])
   const opHalf = shoot(one({ width: 40, height: 40, background: '#000000', render: () => effect({ flash: 1, opacity: 0.5 }) }), {}, 0)
   assert.ok(Math.abs(opHalf.px(20, 20)[0] - 128) <= 3)
+})
+
+test('EffectNode: 大きいぼかしは縮めて掛けても、全解像度で掛けた絵とほぼ同じ', () => {
+  const scene = [
+    rect({ x: 0, y: 0, width: 160, height: 120, fill: linearGradient(120, [[0, '#203050'], [1, '#c060e0']]) }),
+    rect({ x: 40, y: 30, width: 60, height: 50, fill: '#ffffff' }),
+    rect({ x: 120, y: 0, width: 3, height: 120, fill: '#ffd54a' }),
+  ]
+  const comp = (fx: number) => one({ width: 320, height: 240, render: () => (fx ? [...scene, effect({ blur: fx })] : scene) })
+  const sharp = shoot(comp(0), {}, 0)
+  for (const radius of [8, 24]) {
+    const full = createCanvas(320, 240)
+    const ctx = full.getContext('2d')
+    const copy = createCanvas(320, 240)
+    const c = copy.getContext('2d')
+    c.putImageData(new ImageData(new Uint8ClampedArray(sharp.data), 320, 240), 0, 0)
+    ctx.drawImage(copy, 0, 0)
+    ctx.filter = `blur(${radius}px)`
+    ctx.drawImage(copy, 0, 0)
+    const want = full.data()
+    const got = shoot(comp(radius), {}, 0).data
+    let sum = 0
+    let max = 0
+    for (let i = 0; i < got.length; i++) {
+      const d = Math.abs(got[i]! - want[i]!)
+      sum += d
+      if (d > max) max = d
+    }
+    assert.ok(sum / got.length < 2, `blur ${radius}: 差の平均 ${(sum / got.length).toFixed(2)}`)
+    assert.ok(max < 24, `blur ${radius}: 差の最大 ${max}`)
+  }
 })
 
 test('ノード単位の grain・rgb は透明領域を汚さず、背後の絵をそのまま見せる', () => {
