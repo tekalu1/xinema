@@ -175,12 +175,13 @@ function makeEnv<P>(comp: Composition<P>, props: P, frame: number, assets: Asset
 }
 
 /** 縮小したオフスクリーンに、論理座標の場面を写す。 */
-function drawScaled(ctx: Canvas2D, env: Env, draw: () => void): void {
-  if (env.scale === 1) {
+function drawScaled(ctx: Canvas2D, env: Env, x: number, y: number, draw: () => void): void {
+  if (!x && !y && env.scale === 1) {
     draw()
     return
   }
   ctx.save()
+  if (x || y) ctx.translate(x, y)
   ctx.scale(env.scale, env.scale)
   draw()
   ctx.restore()
@@ -369,11 +370,12 @@ function applyChroma(dest: CanvasRenderingContext2D, width: number, height: numb
 }
 
 /** 粒の大きさは作品の大きさ（`fullWidth` × `fullHeight`）で決める。縮小描画では、同じ粒を縮めて重ねる。 */
-function applyGrain(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, tileIndex: number, preserveAlpha: boolean, fullWidth = width, fullHeight = height) {
+function applyGrain(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, tileIndex: number, preserveAlpha: boolean, fullWidth = width, fullHeight = height, grid?: Box) {
   const alpha = clamp01(amount)
   if (alpha <= 0) return
   const key = dest as unknown as Canvas2D
-  const tiles = scaledGrainTilesFor(key, fullWidth, fullHeight, width, height)
+  const { x: left, y: top, w: tileWidth, h: tileHeight } = grid ?? { x: 0, y: 0, w: width, h: height }
+  const tiles = scaledGrainTilesFor(key, fullWidth, fullHeight, tileWidth, tileHeight)
   const tile = tiles[((tileIndex % tiles.length) + tiles.length) % tiles.length]!
   dest.save()
   dest.globalCompositeOperation = 'overlay'
@@ -381,7 +383,14 @@ function applyGrain(dest: CanvasRenderingContext2D, width: number, height: numbe
   dest.filter = 'none'
   if (preserveAlpha) {
     const aux = layerFor(key, width, height, 3)
-    aux.drawImage(tile, 0, 0, width, height)
+    // Repeat the original frame's tile, anchored to the original pixel origin.
+    const startX = left - Math.ceil(left / tileWidth) * tileWidth
+    const startY = top - Math.ceil(top / tileHeight) * tileHeight
+    for (let y = startY; y < height; y += tileHeight) {
+      for (let x = startX; x < width; x += tileWidth) {
+        aux.drawImage(tile, x, y, tileWidth, tileHeight)
+      }
+    }
     aux.globalCompositeOperation = 'destination-in'
     aux.drawImage(dest.canvas, 0, 0)
     aux.globalCompositeOperation = 'source-over'
@@ -401,22 +410,31 @@ function applyBloom(
   radius: number,
   outputWidth = width,
   outputHeight = height,
+  grid?: Box,
 ) {
   const alpha = clamp01(amount)
   if (alpha <= 0) return
-  const bw = Math.max(1, Math.round(width / 4))
-  const bh = Math.max(1, Math.round(height / 4))
-  const small = layerFor(dest as unknown as Canvas2D, bw, bh, 4)
+  // Preserve the original downsampling ratio and phase even for odd frame sizes.
+  const fw = grid?.w ?? width
+  const fh = grid?.h ?? height
+  const bw = Math.max(1, Math.round(fw / 4))
+  const bh = Math.max(1, Math.round(fh / 4))
+  const sw = grid ? width * bw / fw : bw
+  const sh = grid ? height * bh / fh : bh
+  const dx = grid ? Math.ceil(grid.x * bw / fw) - grid.x * bw / fw : 0
+  const dy = grid ? Math.ceil(grid.y * bh / fh) - grid.y * bh / fh : 0
+  const small = layerFor(dest as unknown as Canvas2D, Math.ceil(sw + dx), Math.ceil(sh + dy), 4)
   small.save()
   small.globalCompositeOperation = 'source-over'
   small.filter = radius > 0 ? `blur(${radius}px)` : 'none'
-  small.drawImage(source, 0, 0, bw, bh)
+  small.drawImage(source, dx, dy, sw, sh)
   small.restore()
   dest.save()
   dest.globalCompositeOperation = 'screen'
   dest.globalAlpha *= alpha
   dest.filter = 'none'
-  dest.drawImage(small.canvas, 0, 0, outputWidth, outputHeight)
+  if (grid) dest.drawImage(small.canvas, dx, dy, sw, sh, 0, 0, outputWidth, outputHeight)
+  else dest.drawImage(small.canvas, 0, 0, outputWidth, outputHeight)
   dest.restore()
 }
 
@@ -557,32 +575,77 @@ function drawEffect(ctx: Canvas2D, node: EffectNode, env: Env): void {
   dest.restore()
 }
 
+// Keep the original pixel grid. Only extend it if the destination reaches outside
+// the frame. A nested layer sees its actual destination, including any padding.
+function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, glow: number, rgb: number) {
+  const { pixelWidth: w, pixelHeight: h, scale } = env
+  const m = dest.getTransform?.()
+  if (!m) return
+  const dw = dest.canvas.width
+  const dh = dest.canvas.height
+  if (!m.b && !m.c && !m.e && !m.f && (m.a === scale || m.a === Math.fround(scale)) && m.d === m.a && dw === w && dh === h) return
+  const det = m.a * m.d - m.b * m.c
+  if (!det) return
+  // Inverse transform from destination pixels to source pixels.
+  const a = (w / env.width) * m.d / det
+  const b = -(h / env.height) * m.b / det
+  const c = -(w / env.width) * m.c / det
+  const d = (h / env.height) * m.a / det
+  const x = -a * m.e - c * m.f
+  const y = -b * m.e - d * m.f
+  const left = -x - Math.min(0, a * dw) - Math.min(0, c * dh)
+  const right = x + Math.max(0, a * dw) + Math.max(0, c * dh) - w
+  const top = -y - Math.min(0, b * dw) - Math.min(0, d * dh)
+  const bottom = y + Math.max(0, b * dw) + Math.max(0, d * dh) - h
+  if (Math.max(left, right, top, bottom) <= 1e-6) return
+
+  // Blur is in destination pixels, bloom in source pixels at quarter resolution.
+  const halo = glow > 0 ? 3 * (blur + glow / 2) * scale + 4 : 0
+  const padX = 1 + Math.abs(rgb) * scale + Math.max(halo, 3 * blur * scale * (Math.abs(a) + Math.abs(c)))
+  const padY = 1 + Math.max(halo, 3 * blur * scale * (Math.abs(b) + Math.abs(d)))
+  const step = glow > 0 ? 4 : 1
+  const pad = (v: number) => Math.max(0, Math.ceil(v / step) * step)
+  const l = pad(left + padX)
+  const t = pad(top + padY)
+  const width = w + l + pad(right + padX)
+  const height = h + t + pad(bottom + padY)
+  // Fall back to the original frame for extreme zooms (64 MiB per RGBA surface).
+  if (!(width <= 8192 && height <= 8192 && width * height <= Math.min(16 * w * h, 2 ** 24))) return
+  return { l, t, width, height }
+}
+
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   if (node.type === 'effect') return drawEffect(ctx, node, env)
   const { blur = 0, rgb = 0, grain = 0, glow = 0, blend, mask } = node
   if (!blur && !rgb && !grain && !glow && !blend && !mask) return drawContent(ctx, node, env)
 
   const { width, height, pixelWidth, pixelHeight, frame, scale } = env
-  const layer = layerFor(ctx, pixelWidth, pixelHeight)
-  drawScaled(layer as unknown as Canvas2D, env, () => drawContent(layer as unknown as Canvas2D, node, env))
+  const dest = ctx as unknown as CanvasRenderingContext2D
+  const padding = layerPadding(dest, env, blur, glow, rgb)
+  const { l = 0, t = 0, width: w = pixelWidth, height: h = pixelHeight } = padding ?? {}
+  const layer = layerFor(ctx, w, h)
+  drawScaled(layer as unknown as Canvas2D, env, l, t, () => drawContent(layer as unknown as Canvas2D, node, env))
   if (mask) {
     // Draw the mask on its own layer, then keep (or, inverted, remove) the content where the mask has alpha.
-    const stencil = layerFor(ctx, pixelWidth, pixelHeight, 1)
-    drawScaled(stencil as unknown as Canvas2D, env, () => drawNode(stencil as unknown as Canvas2D, mask, env))
+    const stencil = layerFor(ctx, w, h, 1)
+    drawScaled(stencil as unknown as Canvas2D, env, l, t, () => drawNode(stencil as unknown as Canvas2D, mask, env))
     layer.save()
     layer.globalCompositeOperation = node.maskInvert ? 'destination-out' : 'destination-in'
     layer.drawImage(stencil.canvas, 0, 0)
     layer.restore()
   }
-  if (rgb) applyChroma(layer, pixelWidth, pixelHeight, rgb * scale, true)
-  if (grain > 0) applyGrain(layer, pixelWidth, pixelHeight, grain / 100, frame, true, width, height)
-  const dest = ctx as unknown as CanvasRenderingContext2D
+  if (rgb) applyChroma(layer, w, h, Math.min(pixelWidth - 1, Math.abs(rgb * scale)), true)
+  const grid = padding ? { x: l, y: t, w: pixelWidth, h: pixelHeight } : undefined
+  if (grain > 0) applyGrain(layer, w, h, grain / 100, frame, true, width, height, grid)
   dest.save()
+  if (padding) dest.translate(-l * width / pixelWidth, -t * height / pixelHeight)
+  const outW = padding ? w * width / pixelWidth : width
+  const outH = padding ? h * height / pixelHeight : height
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
   if (blur > 0) dest.filter = `blur(${blur * scale}px)`
-  dest.drawImage(layer.canvas, 0, 0, width, height)
+  dest.drawImage(layer.canvas, 0, 0, outW, outH)
   dest.filter = 'none'
-  if (glow > 0) applyBloom(dest, layer.canvas, pixelWidth, pixelHeight, glow / 100, ((blur + glow / 2) / 4) * scale, width, height)
+  if (glow > 0) applyBloom(dest, layer.canvas, w, h, glow / 100, ((blur + glow / 2) / 4) * scale, outW, outH, grid)
   dest.restore()
 }
 
