@@ -1,9 +1,9 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { composition, fitRect, gradientLine, group, image, linearGradient, path, rect, shrinkFactor, text } from '../src/index.ts'
+import { composition, drawFrame, effect, fitRect, gradientLine, group, image, linearGradient, path, prepareFrame, rect, shrinkFactor, text, video } from '../src/index.ts'
 import type { AssetStore, Composition } from '../src/index.ts'
-import { loadAssets, nodePlatform } from '../src/node.ts'
+import { createFrameCanvas, loadAssets, nodePlatform } from '../src/node.ts'
 import { noAssets, scan, shoot } from './helpers/pixels.ts'
 
 const FONT = fileURLToPath(new URL('./fixtures/XinemaTestSans-Black.ttf', import.meta.url))
@@ -41,6 +41,88 @@ test('per-frame filters and stable text reveal', () => {
   assert.equal(scan(reveal(0), isWhite).count, 0)
   assert.ok(scan(reveal(1), isWhite).count > 0)
   assert.equal(scan(reveal(1), isWhite).x0, scan(reveal(2), isWhite).x0)
+})
+
+test('drawFrame scale: 縮めた画布に論理座標の場面を写し、効果も縮めた画素で処理する', async () => {
+  const comp = one({
+    width: 100,
+    height: 100,
+    render: () => group([rect({ x: 20, y: 20, width: 40, height: 40, fill: '#ff0000' })], { blur: 4 }),
+  })
+  const { canvas, ctx } = createFrameCanvas(comp, {}, { scale: 0.5 })
+  assert.deepEqual([canvas.width, canvas.height], [50, 50])
+  drawFrame(ctx, comp, {}, 0, noAssets, { scale: 0.5 })
+  const data = new Uint8ClampedArray(canvas.data())
+  const shot = { width: 50, height: 50, data, px: (x: number, y: number) => {
+    const i = (y * 50 + x) * 4
+    return [data[i] as number, data[i + 1] as number, data[i + 2] as number, data[i + 3] as number] as [number, number, number, number]
+  } }
+  const red = scan(shot, isRed)
+  assert.ok(red.count > 100, `縮めた赤い面がある ${JSON.stringify(red)}`)
+  assert.ok(Math.abs((red.x0 + red.x1) / 2 - 19.5) <= 2 && Math.abs((red.y0 + red.y1) / 2 - 19.5) <= 2, JSON.stringify(red))
+
+  const effected = one({ width: 80, height: 60, background: '#c0c0c0', render: () => video('unused.mp4') })
+  let target: { width: number; height: number } | undefined
+  const store: AssetStore = {
+    image: () => undefined,
+    video: () => ({
+      width: 80,
+      height: 60,
+      seek: async (_seconds, t) => {
+        target = t
+      },
+      dispose: () => {},
+    }),
+  }
+  await prepareFrame(effected, {}, 0, store, { scale: 0.5 })
+  assert.deepEqual(target, { width: 40, height: 30 })
+
+  const vig = one({ width: 80, height: 60, background: '#c0c0c0', render: () => effect({ vignette: 1 }) })
+  const small = createFrameCanvas(vig, {}, { scale: 0.5 })
+  drawFrame(small.ctx, vig, {}, 0, noAssets, { scale: 0.5 })
+  const vd = new Uint8ClampedArray(small.canvas.data())
+  const vpx = (x: number, y: number) => vd[(y * small.canvas.width + x) * 4] as number
+  assert.ok(vpx(20, 15) > 150, `中央は明るい ${vpx(20, 15)}`)
+  assert.ok(vpx(1, 1) < 80, `角は暗い ${vpx(1, 1)}`)
+})
+
+test('drawFrame scale: 影と粒は、原寸で描いてから縮めた絵と同じに見える', () => {
+  const shadow = { color: '#000000', blur: 24, x: 40, y: 40 }
+  const letters = { font: 'Test', size: 110, weight: 900, color: '#ff0000', shadow }
+  const flat = () => rect({ fill: '#808080' })
+  const scenes: Record<string, () => Parameters<typeof group>[0][number] | Parameters<typeof group>[0]> = {
+    横書き: () => text('HI', { ...letters, stroke: { width: 8, color: '#ffffff' } }),
+    縦書き: () => text('HI', { ...letters, vertical: true }),
+    図形: () => path('M100 100 H260 V260 H100 Z', { fill: '#ff0000', shadow }),
+    ノードの粒: () => group([flat()], { grain: 100 }),
+    効果の粒: () => [flat(), effect({ grain: 1 })],
+  }
+  for (const [name, render] of Object.entries(scenes)) {
+    const comp = one({ width: 400, height: 400, background: '#c0c0c0', fonts, render })
+    const shot = (scale: number) => {
+      const { canvas, ctx } = createFrameCanvas(comp, {}, { scale })
+      drawFrame(ctx, comp, {}, 0, assets, { scale })
+      return { width: canvas.width, data: canvas.data() }
+    }
+    const full = shot(1)
+    for (const factor of [2, 4]) {
+      const small = shot(1 / factor)
+      let sum = 0
+      for (let y = 0; y < small.width; y++) {
+        for (let x = 0; x < small.width; x++) {
+          for (let c = 0; c < 3; c++) {
+            let average = 0
+            for (let dy = 0; dy < factor; dy++) {
+              for (let dx = 0; dx < factor; dx++) average += full.data[((y * factor + dy) * full.width + x * factor + dx) * 4 + c] as number
+            }
+            sum += Math.abs(average / factor ** 2 - (small.data[(y * small.width + x) * 4 + c] as number))
+          }
+        }
+      }
+      const mean = sum / (small.width * small.width * 3)
+      assert.ok(mean < 3, `${name} 1/${factor}: 画素の差の平均 ${mean.toFixed(2)}`)
+    }
+  }
 })
 
 test('fitRect: cover / contain / fill', () => {

@@ -176,9 +176,9 @@ Six entry points:
 
 | Import | Contents |
 | --- | --- |
-| `xinema` | Scene building (`composition`, `seq`, `series`, `group`, `rect`, `text`, `image`, `video`, `sound`, `linearGradient`), `interpolate`, `spring`, `Easing`, `resolveFrame`, `drawFrame` |
+| `xinema` | Scene building (`composition`, `seq`, `series`, `group`, `rect`, `text`, `image`, `video`, `sound`, `linearGradient`), `interpolate`, `spring`, `Easing`, `resolveFrame`, `drawFrame`, `loadAssetsForFrames` |
 | `xinema/browser` | `createPlayer`, `browserPlatform`, `createBrowserAudio` |
-| `xinema/node` | `renderVideo`, `joinChunks`, `renderAudio`, `mixAudio`, `nodePlatform` |
+| `xinema/node` | `renderVideo`, `joinChunks`, `renderAudio`, `mixAudio`, `nodePlatform`, `createFrameCanvas` |
 | `xinema/react` | `<Preview>` |
 | `xinema/three` | `createBrowserModelPlatform`, `measureGlbWeight`, `sumModelWeights`, `ModelMemoryError` |
 | `xinema/node-3d` | `renderVideoWithModels`, `createNodeModelPlatform`, `prepareGlbModel`, `measureGlbWeight`, `sumModelWeights`, `ModelMemoryError`, `swiftshaderIcdPath` |

@@ -8,7 +8,7 @@ import { createCanvas } from '@napi-rs/canvas'
 import { collectImageSources, collectVideoSources, composition, group, image, rect, resolveFrame, seq, series, video } from '../src/index.ts'
 import type { Platform } from '../src/index.ts'
 import { collectAssetSources } from '../src/assets.ts'
-import { loadAssets, nodePlatform } from '../src/node.ts'
+import { loadAssets, loadAssetsForFrames, nodePlatform } from '../src/node.ts'
 import { scan, shoot } from './helpers/pixels.ts'
 
 let dir: string
@@ -50,6 +50,37 @@ test('loadAssets: 全コマを調べて使う画像を 1 回ずつ読む', async
   assert.equal(store.image('c.png')?.width, 10)
   assert.equal(store.image('zzz.png'), undefined)
   assert.deepEqual(store.failures, [])
+})
+
+test('loadAssetsForFrames: 指定したコマに見える素材だけを読み、重複と範囲外を除く', async () => {
+  const calls: string[] = []
+  const platform: Platform = {
+    loadImage: async (src) => {
+      calls.push(src)
+      return { width: 10, height: 10 }
+    },
+    loadFont: async () => {},
+  }
+  const comp = composition({
+    width: 10,
+    height: 10,
+    fps: 30,
+    duration: 40,
+    render: () => [
+      image('always.png'),
+      seq(10, image('early.png')),
+      seq(10, image('late.png'), { from: 20 }),
+      seq(5, (f) => image(`dyn${f}.png`), { from: 30 }),
+    ],
+  })
+  const store = await loadAssetsForFrames(comp, {}, [1, 1, 2, 999], platform)
+  assert.deepEqual([...calls].sort(), ['always.png', 'early.png'])
+  assert.equal(store.image('late.png'), undefined)
+  assert.equal(store.image('dyn0.png'), undefined)
+
+  calls.length = 0
+  await loadAssetsForFrames(comp, {}, [21, 31], platform)
+  assert.deepEqual([...calls].sort(), ['always.png', 'dyn1.png', 'late.png'])
 })
 
 test('loadAssets: 失敗しても止まらず、failures に残る', async () => {
