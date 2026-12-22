@@ -37,7 +37,7 @@ All of these are plain props, so a `seq` child function can animate them per fra
 
 ## Scaled rendering and selective loading
 
-`drawFrame` and `prepareFrame` accept `{ scale }` (default 1). Node's `createFrameCanvas` takes the same option and returns a canvas of the scaled pixel size. Scene coordinates stay logical; offscreen layers, full-canvas effects, filter radii, video decode targets and model render targets are processed at that pixel size. Scale 1 keeps the previous pixels.
+`drawFrame` and `prepareFrame` accept `{ scale }` (default 1). Node's `createFrameCanvas` takes the same option and returns a canvas of the scaled pixel size. Scene coordinates stay logical; offscreen layers, full-canvas effects, filter radii, video decode targets and model render targets are processed at that pixel size. Shadow blur and offsets are multiplied by `scale` (canvas does not transform them), and grain is the full-size grain reduced to the output, so a scaled frame looks like the full frame downscaled. Scale 1 keeps the previous pixels.
 
 `loadAssetsForFrames(comp, props, frames, platform)` resolves only the requested in-range frames (deduplicated) and loads fonts plus the images and videos visible there, without scanning the whole timeline. Function children of `seq` are evaluated only on those frames. Models use the same windowed preparation as `loadAssets`; `renderVideo` still uses `loadAssets`, so export output is unchanged.
 

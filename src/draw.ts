@@ -271,6 +271,32 @@ function grainTilesFor(ctx: Canvas2D, width: number, height: number): HTMLCanvas
   return tiles
 }
 
+/**
+ * 縮小描画の粒。原寸で重ねる絵（粒を `fullWidth` × `fullHeight` へ伸ばしたもの）を、出力の大きさへ縮めて作る。
+ * 半分ずつ縮めて画素の平均を保つので、原寸で描いてから縮めた絵と同じ強さに見える。
+ */
+function scaledGrainTilesFor(ctx: Canvas2D, fullWidth: number, fullHeight: number, width: number, height: number): HTMLCanvasElement[] {
+  const tiles = grainTilesFor(ctx, fullWidth, fullHeight)
+  if (width === fullWidth && height === fullHeight) return tiles
+  const map = grainCache.get(cacheOwner(ctx))!
+  const key = `${fullWidth}x${fullHeight}>${width}x${height}`
+  const hit = map.get(key)
+  if (hit) return hit
+  if (map.size >= MAX_STATIC_CACHE) map.delete(map.keys().next().value as string)
+  const resize = (source: HTMLCanvasElement, w: number, h: number) => {
+    const x = createOffscreen(ctx, w, h)
+    x.drawImage(source, 0, 0, w, h)
+    return x.canvas
+  }
+  const scaled = tiles.map((tile) => {
+    let image = resize(tile, fullWidth, fullHeight)
+    while (image.width > width * 2 && image.height > height * 2) image = resize(image, Math.ceil(image.width / 2), Math.ceil(image.height / 2))
+    return resize(image, width, height)
+  })
+  map.set(key, scaled)
+  return scaled
+}
+
 function vignetteFor(ctx: Canvas2D, width: number, height: number): HTMLCanvasElement {
   const owner = cacheOwner(ctx)
   let map = vignetteCache.get(owner)
@@ -332,11 +358,12 @@ function applyChroma(dest: CanvasRenderingContext2D, width: number, height: numb
   dest.restore()
 }
 
-function applyGrain(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, tileIndex: number, preserveAlpha: boolean) {
+/** 粒の大きさは作品の大きさ（`fullWidth` × `fullHeight`）で決める。縮小描画では、同じ粒を縮めて重ねる。 */
+function applyGrain(dest: CanvasRenderingContext2D, width: number, height: number, amount: number, tileIndex: number, preserveAlpha: boolean, fullWidth = width, fullHeight = height) {
   const alpha = clamp01(amount)
   if (alpha <= 0) return
   const key = dest as unknown as Canvas2D
-  const tiles = grainTilesFor(key, width, height)
+  const tiles = scaledGrainTilesFor(key, fullWidth, fullHeight, width, height)
   const tile = tiles[((tileIndex % tiles.length) + tiles.length) % tiles.length]!
   dest.save()
   dest.globalCompositeOperation = 'overlay'
@@ -485,7 +512,7 @@ function drawEffect(ctx: Canvas2D, node: EffectNode, env: Env): void {
   if (slices > 0.001) applySlices(target, pixelWidth, pixelHeight, slices, frame)
   if (grain > 0) {
     const tileIndex = Math.floor((frame * 24) / fps)
-    applyGrain(target, pixelWidth, pixelHeight, grain, tileIndex, false)
+    applyGrain(target, pixelWidth, pixelHeight, grain, tileIndex, false, width, height)
   }
   if (vignette > 0) applyVignette(target, pixelWidth, pixelHeight, vignette)
   if (flash > 0.001) applyFlash(target, pixelWidth, pixelHeight, flash, flashColor)
@@ -516,7 +543,7 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
     layer.restore()
   }
   if (rgb) applyChroma(layer, pixelWidth, pixelHeight, rgb * scale, true)
-  if (grain > 0) applyGrain(layer, pixelWidth, pixelHeight, grain / 100, frame, true)
+  if (grain > 0) applyGrain(layer, pixelWidth, pixelHeight, grain / 100, frame, true, width, height)
   const dest = ctx as unknown as CanvasRenderingContext2D
   dest.save()
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
@@ -558,6 +585,14 @@ function pathOf(d: string): never {
   return new Ctor(d) as never
 }
 
+/** 影を掛ける（無ければ外す）。canvas の影のぼかしと位置は変形の影響を受けないので、出力の倍率を掛ける。 */
+function setShadow(ctx: Canvas2D, shadow: TextNode['shadow'], scale: number) {
+  ctx.shadowColor = shadow ? shadow.color : 'transparent'
+  ctx.shadowBlur = (shadow?.blur ?? 0) * scale
+  ctx.shadowOffsetX = (shadow?.x ?? 0) * scale
+  ctx.shadowOffsetY = (shadow?.y ?? 0) * scale
+}
+
 function drawPath(ctx: Canvas2D, n: PathNode, env: Env) {
   const box = boxOf(n, env)
   ctx.save()
@@ -567,12 +602,7 @@ function drawPath(ctx: Canvas2D, n: PathNode, env: Env) {
   const shape = pathOf(n.d)
   const shadow = n.shadow
   if (n.fill !== undefined) {
-    if (shadow) {
-      ctx.shadowColor = shadow.color
-      ctx.shadowBlur = shadow.blur ?? 0
-      ctx.shadowOffsetX = shadow.x ?? 0
-      ctx.shadowOffsetY = shadow.y ?? 0
-    }
+    if (shadow) setShadow(ctx, shadow, env.scale)
     ctx.fillStyle = paintOf(ctx, n.fill, { x: 0, y: 0, w: box.w, h: box.h })
     ctx.fill(shape)
     ctx.shadowColor = 'transparent'
@@ -772,7 +802,7 @@ function charColors(line: Line, chars: readonly string[]): string[] {
   return out
 }
 
-function drawVerticalText(ctx: Canvas2D, n: TextNode, lines: readonly Line[], x: number, y: number, align: 'left' | 'center' | 'right') {
+function drawVerticalText(ctx: Canvas2D, n: TextNode, lines: readonly Line[], x: number, y: number, align: 'left' | 'center' | 'right', scale: number) {
   let size = n.size
   const spacing0 = n.letterSpacing ?? 0
   let spacing = spacing0
@@ -810,13 +840,7 @@ function drawVerticalText(ctx: Canvas2D, n: TextNode, lines: readonly Line[], x:
 
   const stroke = n.stroke
   const behind = stroke?.behind ?? true
-  const shadow = n.shadow
-  const setShadow = (on: boolean) => {
-    ctx.shadowColor = on && shadow ? shadow.color : 'transparent'
-    ctx.shadowBlur = on && shadow ? (shadow.blur ?? 0) : 0
-    ctx.shadowOffsetX = on && shadow ? (shadow.x ?? 0) : 0
-    ctx.shadowOffsetY = on && shadow ? (shadow.y ?? 0) : 0
-  }
+  const shadowed = (on: boolean) => setShadow(ctx, on ? n.shadow : undefined, scale)
   const drawGlyph = (op: 'fillText' | 'strokeText', ch: string, gx: number, gy: number) => {
     if (VERTICAL_ROTATE.has(ch)) {
       ctx.save()
@@ -849,17 +873,17 @@ function drawVerticalText(ctx: Canvas2D, n: TextNode, lines: readonly Line[], x:
   }
 
   if (stroke && behind) {
-    setShadow(true)
+    shadowed(true)
     strokePass()
-    setShadow(false)
+    shadowed(false)
     fillPass()
   } else if (stroke) {
-    setShadow(true)
+    shadowed(true)
     fillPass()
-    setShadow(false)
+    shadowed(false)
     strokePass()
   } else {
-    setShadow(true)
+    shadowed(true)
     fillPass()
   }
 }
@@ -901,7 +925,7 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   applyCommon(ctx, n, { x, y, w: 0, h: 0 }, [x, y])
 
   if (n.vertical) {
-    drawVerticalText(ctx, n, lines, x, y, align)
+    drawVerticalText(ctx, n, lines, x, y, align, env.scale)
     ctx.restore()
     return
   }
@@ -934,13 +958,7 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
   })
   const stroke = n.stroke
   const behind = stroke?.behind ?? true
-  const shadow = n.shadow
-  const setShadow = (on: boolean) => {
-    ctx.shadowColor = on && shadow ? shadow.color : 'transparent'
-    ctx.shadowBlur = on && shadow ? (shadow.blur ?? 0) : 0
-    ctx.shadowOffsetX = on && shadow ? (shadow.x ?? 0) : 0
-    ctx.shadowOffsetY = on && shadow ? (shadow.y ?? 0) : 0
-  }
+  const shadowed = (on: boolean) => setShadow(ctx, on ? n.shadow : undefined, env.scale)
   const strokePass = () => {
     if (!stroke) return
     ctx.lineJoin = 'round'
@@ -957,17 +975,17 @@ function drawText(ctx: Canvas2D, n: TextNode, env: Env) {
 
   if (stroke && behind) {
     // 縁取りを先に（文字の後ろに）描く。影は縁取りの外形から落とす（CSS の drop-shadow と同じ見た目）
-    setShadow(true)
+    shadowed(true)
     strokePass()
-    setShadow(false)
+    shadowed(false)
     fillPass()
   } else if (stroke) {
-    setShadow(true)
+    shadowed(true)
     fillPass()
-    setShadow(false)
+    shadowed(false)
     strokePass()
   } else {
-    setShadow(true)
+    shadowed(true)
     fillPass()
   }
   ctx.restore()

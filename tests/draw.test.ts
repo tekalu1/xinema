@@ -86,6 +86,45 @@ test('drawFrame scale: 縮めた画布に論理座標の場面を写し、効果
   assert.ok(vpx(1, 1) < 80, `角は暗い ${vpx(1, 1)}`)
 })
 
+test('drawFrame scale: 影と粒は、原寸で描いてから縮めた絵と同じに見える', () => {
+  const shadow = { color: '#000000', blur: 24, x: 40, y: 40 }
+  const letters = { font: 'Test', size: 110, weight: 900, color: '#ff0000', shadow }
+  const flat = () => rect({ fill: '#808080' })
+  const scenes: Record<string, () => Parameters<typeof group>[0][number] | Parameters<typeof group>[0]> = {
+    横書き: () => text('HI', { ...letters, stroke: { width: 8, color: '#ffffff' } }),
+    縦書き: () => text('HI', { ...letters, vertical: true }),
+    図形: () => path('M100 100 H260 V260 H100 Z', { fill: '#ff0000', shadow }),
+    ノードの粒: () => group([flat()], { grain: 100 }),
+    効果の粒: () => [flat(), effect({ grain: 1 })],
+  }
+  for (const [name, render] of Object.entries(scenes)) {
+    const comp = one({ width: 400, height: 400, background: '#c0c0c0', fonts, render })
+    const shot = (scale: number) => {
+      const { canvas, ctx } = createFrameCanvas(comp, {}, { scale })
+      drawFrame(ctx, comp, {}, 0, assets, { scale })
+      return { width: canvas.width, data: canvas.data() }
+    }
+    const full = shot(1)
+    for (const factor of [2, 4]) {
+      const small = shot(1 / factor)
+      let sum = 0
+      for (let y = 0; y < small.width; y++) {
+        for (let x = 0; x < small.width; x++) {
+          for (let c = 0; c < 3; c++) {
+            let average = 0
+            for (let dy = 0; dy < factor; dy++) {
+              for (let dx = 0; dx < factor; dx++) average += full.data[((y * factor + dy) * full.width + x * factor + dx) * 4 + c] as number
+            }
+            sum += Math.abs(average / factor ** 2 - (small.data[(y * small.width + x) * 4 + c] as number))
+          }
+        }
+      }
+      const mean = sum / (small.width * small.width * 3)
+      assert.ok(mean < 3, `${name} 1/${factor}: 画素の差の平均 ${mean.toFixed(2)}`)
+    }
+  }
+})
+
 test('fitRect: cover / contain / fill', () => {
   const box = { x: 0, y: 0, w: 100, h: 100 }
   // 横長 200×100 の素材
