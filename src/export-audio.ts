@@ -20,7 +20,7 @@ export type MixOptions = {
 export type RenderAudioOptions = MixOptions & {
   /** 書き出す m4a（AAC）のパス。一時ファイルに書いてから置き換える。 */
   out: string
-  /** 既定 192（kbps）。 */
+  /** 既定 256（kbps）。 */
   bitrateKbps?: number
 }
 
@@ -36,6 +36,48 @@ export type MixedAudio = {
 /** コマ → サンプルの位置。累積でなく、場面の先頭からの位置で丸めるので、何コマ進んでも端数がたまらない。 */
 export const sampleAt = (frame: number, sampleRate: number, fps: number): number => Math.round((frame * sampleRate) / fps)
 
+export const AAC_BITRATE_KBPS = 256
+export const TRUE_PEAK_LIMIT_DB = -1.5
+
+export function aacEncodeArgs(bitrateKbps = AAC_BITRATE_KBPS): string[] {
+  return ['-c:a', 'aac', '-aac_coder', 'fast', '-aac_is', '0', '-aac_pns', '0', '-aac_tns', '0', '-b:a', `${bitrateKbps}k`]
+}
+
+function truePeakLimiterFilter(sampleRate: number, limitDb = TRUE_PEAK_LIMIT_DB): string {
+  const limit = 10 ** (limitDb / 20)
+  return `aresample=${sampleRate * 4},alimiter=level=false:limit=${limit}:attack=2:release=10:latency=true,aresample=${sampleRate}`
+}
+
+function parseTruePeakDb(stderr: Buffer): number {
+  const text = stderr.toString('utf8')
+  const match = /Summary:[\s\S]*?True peak:\s*Peak:\s+(-?[\d.]+|-inf) dBFS/.exec(text)
+  if (!match) throw new Error(`ffmpeg の真のピークを読めない: ${text.trim().slice(-300)}`)
+  return match[1] === '-inf' ? -Infinity : Number(match[1])
+}
+
+async function measureTruePeakDb(args: string[], input: Buffer | undefined, signal?: AbortSignal): Promise<number> {
+  const { stderr } = await ffmpegDetailed(['-nostats', ...args], input, signal, 'info')
+  return parseTruePeakDb(stderr)
+}
+
+export async function aacInputFilterForPcm(mixed: MixedAudio, signal?: AbortSignal): Promise<string | undefined> {
+  const input = Buffer.from(mixed.samples.buffer, mixed.samples.byteOffset, mixed.samples.byteLength)
+  const truePeakDb = await measureTruePeakDb([
+    '-f', 'f32le', '-ar', String(mixed.sampleRate), '-ac', '2', '-i', 'pipe:0',
+    '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-',
+  ], input, signal)
+  return truePeakDb > TRUE_PEAK_LIMIT_DB ? truePeakLimiterFilter(mixed.sampleRate) : undefined
+}
+
+async function truePeakDbOfFile(src: string, signal?: AbortSignal): Promise<number> {
+  return measureTruePeakDb(['-i', src, '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-'], undefined, signal)
+}
+
+export async function aacInputFilterForFile(src: string, sampleRate: number, signal?: AbortSignal): Promise<string | undefined> {
+  const truePeakDb = await truePeakDbOfFile(src, signal)
+  return truePeakDb > TRUE_PEAK_LIMIT_DB ? truePeakLimiterFilter(sampleRate) : undefined
+}
+
 class AudioAbortError extends Error {
   constructor() {
     super('renderAudio: 中断された')
@@ -43,10 +85,10 @@ class AudioAbortError extends Error {
   }
 }
 
-function ffmpeg(args: string[], input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+function ffmpegDetailed(args: string[], input: Buffer | undefined, signal: AbortSignal | undefined, logLevel: 'error' | 'info'): Promise<{ stdout: Buffer; stderr: Buffer }> {
   if (signal?.aborted) return Promise.reject(new AudioAbortError())
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', 'error', ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', logLevel, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
     const out: Buffer[] = []
     const err: Buffer[] = []
     const onAbort = () => {
@@ -63,11 +105,15 @@ function ffmpeg(args: string[], input?: Buffer, signal?: AbortSignal): Promise<B
     child.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort)
       if (signal?.aborted) reject(new AudioAbortError())
-      else if (code === 0) resolve(Buffer.concat(out))
+      else if (code === 0) resolve({ stdout: Buffer.concat(out), stderr: Buffer.concat(err) })
       else reject(new Error(`ffmpeg が失敗した (code ${code}): ${Buffer.concat(err).toString('utf8').trim()}`))
     })
     child.stdin.end(input)
   })
+}
+
+async function ffmpeg(args: string[], input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  return (await ffmpegDetailed(args, input, signal, 'error')).stdout
 }
 
 /** 1 つの音を、trim の範囲だけ 2 チャンネル・指定のサンプルレートの PCM にする。 */
@@ -158,21 +204,30 @@ export async function mixAudio<P>(comp: Composition<P>, props: P, options: MixOp
   return { sampleRate, channels: 2, length, samples: mix }
 }
 
-/** 場面の音を混ぜて、AAC（m4a）で `out` に書く。混ぜた和が ±1 を超える分は切り詰める。 */
+/** 場面の音を混ぜて、AAC（m4a）で `out` に書く。真のピークが上限を超えるときだけ、その山を抑える。 */
 export async function renderAudio<P>(comp: Composition<P>, props: P, options: RenderAudioOptions): Promise<MixedAudio> {
   const mixed = await mixAudio(comp, props, options)
-  const clipped = new Float32Array(mixed.samples.length)
-  for (let i = 0; i < clipped.length; i++) clipped[i] = Math.max(-1, Math.min(1, mixed.samples[i] as number))
+  const input = Buffer.from(mixed.samples.buffer, mixed.samples.byteOffset, mixed.samples.byteLength)
+  let filter = await aacInputFilterForPcm(mixed, options.signal)
   const part = `${options.out}.part`
   try {
-    await ffmpeg(
-      [
-        '-y', '-f', 'f32le', '-ar', String(mixed.sampleRate), '-ac', '2', '-i', 'pipe:0',
-        '-c:a', 'aac', '-b:a', `${options.bitrateKbps ?? 192}k`, '-movflags', '+faststart', '-f', 'mp4', part,
-      ],
-      Buffer.from(clipped.buffer, clipped.byteOffset, clipped.byteLength),
-      options.signal,
-    )
+    let limitDb = TRUE_PEAK_LIMIT_DB
+    for (let attempt = 0; ; attempt++) {
+      await ffmpeg(
+        [
+          '-y', '-f', 'f32le', '-ar', String(mixed.sampleRate), '-ac', '2', '-i', 'pipe:0',
+          ...(filter ? ['-af', filter] : []),
+          ...aacEncodeArgs(options.bitrateKbps), '-movflags', '+faststart', '-f', 'mp4', part,
+        ],
+        input,
+        options.signal,
+      )
+      const outputTruePeakDb = await truePeakDbOfFile(part, options.signal)
+      if (outputTruePeakDb <= 0) break
+      if (attempt >= 3) throw new Error(`renderAudio: AAC の真のピークを 0 dBFS 以下にできない (${outputTruePeakDb} dBFS)`)
+      limitDb -= outputTruePeakDb + 0.5
+      filter = truePeakLimiterFilter(mixed.sampleRate, limitDb)
+    }
     await rename(part, options.out)
   } finally {
     await rm(part, { force: true })

@@ -44,6 +44,10 @@ All of these are plain props, so a `seq` child function can animate them per fra
 
 `sound(src, { pan: (frame) => number })` moves a sound between left (-1) and right (1), counting frames from the start of the sound and joining them linearly like `volume`. Export and preview use the `StereoPannerNode` formula for stereo input (mono sources are upmixed first), values are clamped to -1..1 and non-finite values are centered. Without `pan` the channels are untouched. `video` sound has no pan.
 
+## Audio export
+
+`renderAudio` mixes to stereo floating-point PCM and measures the true peak with ffmpeg's `ebur128`. If it is above -1.5 dBFS, only that export is passed through a lookahead `alimiter` at 4x oversampling; quieter audio is sent to the encoder without a filter, so the pre-encode PCM is unchanged. AAC uses 256 kbps by default with ffmpeg's `fast` coder and intensity stereo, PNS and TNS disabled. The encoded file is measured again and, if its true peak is still above 0 dBFS, the limiter ceiling is lowered and the audio is encoded again (up to four attempts). `renderVideo` stream-copies the AAC it generated instead of encoding it again. `joinChunks` also copies AAC input that already covers the video; other audio is encoded once with the same AAC settings and conditional limiting.
+
 ## Scaled rendering and selective loading
 
 `drawFrame` and `prepareFrame` accept `{ scale }` (default 1). Node's `createFrameCanvas` takes the same option and returns a canvas of the scaled pixel size. Scene coordinates stay logical; offscreen layers, full-canvas effects, filter radii, video decode targets and model render targets are processed at that pixel size. Shadow blur and offsets are multiplied by `scale` (canvas does not transform them), and grain is the full-size grain reduced to the output, so a scaled frame looks like the full frame downscaled. Scale 1 takes the same path as a call without `scale`.

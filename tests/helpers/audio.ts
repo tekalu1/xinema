@@ -73,3 +73,24 @@ export function extent(samples: Float32Array, threshold = 1e-6): { first: number
   }
   return first < 0 ? undefined : { first, last }
 }
+
+export function truePeakDb(path: string): number {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', path, '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-'], { encoding: 'utf8' })
+  if (r.status !== 0) throw new Error(`ffmpeg が失敗: ${r.stderr}`)
+  const match = /Summary:[\s\S]*?True peak:\s*Peak:\s+(-?[\d.]+|-inf) dBFS/.exec(r.stderr)
+  if (!match) throw new Error(`ffmpeg の真のピークを読めない: ${r.stderr.trim().slice(-300)}`)
+  return match[1] === '-inf' ? -Infinity : Number(match[1])
+}
+
+export function audioStreamInfo(path: string): { codecName?: string; bitRate?: number; duration?: number } {
+  const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,bit_rate,duration', '-of', 'json', path], { encoding: 'utf8' })
+  if (r.status !== 0) throw new Error(`ffprobe が失敗: ${r.stderr}`)
+  const stream = (JSON.parse(r.stdout) as { streams?: { codec_name?: string; bit_rate?: string; duration?: string }[] }).streams?.[0]
+  return { codecName: stream?.codec_name, bitRate: Number(stream?.bit_rate), duration: Number(stream?.duration) }
+}
+
+export function audioPacketSizes(path: string): number[] {
+  const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=size', '-of', 'json', path], { encoding: 'utf8' })
+  if (r.status !== 0) throw new Error(`ffprobe が失敗: ${r.stderr}`)
+  return ((JSON.parse(r.stdout) as { packets?: { size?: string }[] }).packets ?? []).map((p) => Number(p.size))
+}

@@ -5,8 +5,9 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { audioTracks, composition, group, interpolate, rect, resolveFrame, seq, series, sound, text, video } from '../src/index.ts'
 import { mixAudio, renderAudio, sampleAt } from '../src/node.ts'
+import { aacInputFilterForPcm } from '../src/export-audio.ts'
 import { shoot } from './helpers/pixels.ts'
-import { extent, ffmpegSkip, ffmpegSync, makeConstant, makeSine, makeStep, peak, tempDir } from './helpers/audio.ts'
+import { audioStreamInfo, extent, ffmpegSkip, ffmpegSync, makeConstant, makeSine, makeStep, peak, tempDir, truePeakDb } from './helpers/audio.ts'
 
 const none = {} as Record<string, never>
 
@@ -246,6 +247,27 @@ describe('mixAudio / renderAudio（Node・ffmpeg）', { skip: ffmpegSkip }, () =
     assert.ok(p > 0.6 && p < 0.9, `重ねた音の振幅 ${p}`)
     const { readdirSync } = await import('node:fs')
     assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.part')), [])
+  })
+
+  test('renderAudio: 上限に届かない音にはピークのフィルターを付けない', async () => {
+    const quiet = await mixAudio(scene(() => sound(dc) as never), none, { sampleRate: SR })
+    assert.equal(await aacInputFilterForPcm(quiet), undefined)
+
+    const loudFile = join(dir, 'loud-dc.wav')
+    makeConstant(loudFile, { seconds: 1, sampleRate: SR, value: 1.2 })
+    const loud = await mixAudio(scene(() => sound(loudFile) as never), none, { sampleRate: SR })
+    assert.notEqual(await aacInputFilterForPcm(loud), undefined)
+  })
+
+  test('renderAudio: 真のピークは 0 dBFS 以下、ビットレートは 256 kbps 前後', async () => {
+    const noise = join(dir, 'noise.wav')
+    ffmpegSync(['-f', 'lavfi', '-i', 'anoisesrc=color=white:duration=2:sample_rate=48000:seed=42,pan=stereo|c0=c0|c1=c0', '-c:a', 'pcm_f32le', noise])
+    const out = join(dir, 'noise.m4a')
+    await renderAudio(scene(() => sound(noise) as never, { duration: 60 }), none, { out, sampleRate: SR })
+    assert.ok(truePeakDb(out) <= 0, `true peak ${truePeakDb(out)} dBFS`)
+    const stream = audioStreamInfo(out)
+    assert.equal(stream.codecName, 'aac')
+    assert.ok((stream.bitRate ?? 0) > 240_000, `bitrate ${stream.bitRate}`)
   })
 
   test('読めない音は書き出しを止める（黙って無音にしない）', async () => {
