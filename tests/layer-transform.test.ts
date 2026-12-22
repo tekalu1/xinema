@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCanvas } from '@napi-rs/canvas'
-import { composition, drawFrame, group, rect } from '../src/index.ts'
+import { composition, drawFrame, effect, group, rect, seq, series } from '../src/index.ts'
 import type { RectNode } from '../src/index.ts'
 import { noAssets } from './helpers/pixels.ts'
 import { findChrome, runInChrome } from './helpers/chrome.ts'
@@ -34,6 +34,38 @@ const cases = [
   { parent: { translate: [85, 15] }, x: 50, y: 50 },
   { parent: { scale: 0.55 }, x: 10, y: 60 },
 ] as const
+
+const box = rect({ x: 40, y: 40, width: 20, height: 20, fill: '#fff' })
+const center = rect({ x: 30, y: 30, width: 40, height: 40, fill: '#000' })
+const effects = [
+  { chroma: 6 }, { blur: 4 }, { bloom: 0.6 }, { vignette: 0.8 },
+  { grain: 0.5 }, { chroma: 6, opacity: 0.5 }, { slices: 0.5 }, { flash: 0.5 },
+]
+for (const fx of effects) {
+  for (const parent of [{ rotate: 10 }, { translate: [10, 0] }] as const) {
+    for (const scale of [1, 0.5]) {
+      test(`画面効果の全画素を保つ ${JSON.stringify(fx)} ${JSON.stringify(parent)} ×${scale}`, () => {
+        const node = group([group([box, effect(fx)], { mask: center })], parent)
+        assert.deepEqual(render(node, scale).data, render(node, scale, true).data)
+      })
+    }
+  }
+}
+
+test('孫とマスクの区間内の画面効果でも層を広げない', () => {
+  const nested = group([box, series([seq(1, () => effect({ blur: 4 }))])])
+  for (const child of [group([nested], { mask: center }), rect({ fill: '#fff', mask: nested })]) {
+    const node = group([child], { rotate: 10 })
+    assert.deepEqual(render(node, 0.5).data, render(node, 0.5, true).data)
+  }
+})
+
+test('別の view と区間外の画面効果は層の拡張を妨げない', () => {
+  const view = group([effect({ blur: 4 })], { view: { width: 10, height: 10 } })
+  const child = group([white, view, seq(1, effect({ blur: 4 }), { from: 1 })], { mask })
+  const node = group([child], { translate: [50, 0] })
+  assert.equal(render(node).data[50 * 400 + 20 * 4], 255)
+})
 
 for (const { parent, x, y } of cases) {
   for (const [name, fx] of Object.entries(variants)) {

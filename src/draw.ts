@@ -575,6 +575,14 @@ function drawEffect(ctx: Canvas2D, node: EffectNode, env: Env): void {
   dest.restore()
 }
 
+// resolveFrame has already expanded active sequences, including those in masks.
+// A view isolates its children on a separate canvas, but not its own mask.
+function hasFrameEffect(node: DrawNode): boolean {
+  if (node.type === 'effect') return true
+  if (node.mask && hasFrameEffect(node.mask)) return true
+  return node.type === 'group' && !node.view && (node.children as readonly DrawNode[]).some(hasFrameEffect)
+}
+
 // Keep the original pixel grid. Only extend it if the destination reaches outside
 // the frame. A nested layer sees its actual destination, including any padding.
 function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, glow: number, rgb: number) {
@@ -621,7 +629,9 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
 
   const { width, height, pixelWidth, pixelHeight, frame, scale } = env
   const dest = ctx as unknown as CanvasRenderingContext2D
-  const padding = layerPadding(dest, env, blur, glow, rgb)
+  // drawEffect requires the original frame size and origin. Only scan on expansion.
+  const expansion = layerPadding(dest, env, blur, glow, rgb)
+  const padding = expansion && !hasFrameEffect(node) ? expansion : undefined
   const { l = 0, t = 0, width: w = pixelWidth, height: h = pixelHeight } = padding ?? {}
   const layer = layerFor(ctx, w, h)
   drawScaled(layer as unknown as Canvas2D, env, l, t, () => drawContent(layer as unknown as Canvas2D, node, env))
