@@ -36,6 +36,10 @@ export type RenderVideoOptions = {
   signal?: AbortSignal
   /** 素材の読み込み方。3D を使うときは `xinema/node-3d` の Platform を渡す。 */
   platform?: Platform
+  /** 動画・3D・素材エラーのない時だけ、先に描いたコマを受け取る。
+   * 全体のコマ番号と終了位置（含まない）で呼ぶ。返す RGBA は以後変更しない。undefined なら通常描画。
+   * 先読みの中止と資源の解放は呼び出し側が行う。 */
+  framePixels?: (frame: number, end: number) => Promise<Uint8Array> | undefined
 }
 
 class RenderAbortError extends Error {
@@ -191,9 +195,16 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
         await Promise.race([prepareFrame(comp, props, f, assets), aborted])
         if (opts.signal?.aborted) throw new RenderAbortError()
       }
-      drawFrame(ctx, comp, props, f, assets)
-      // 次のコマを描く間に前の画素が変わらないよう、画素は写してから渡す
-      const buf = Buffer.from(canvas.data())
+      const pending = !assets.needsPrepare && !assets.failures.length && opts.framePixels?.(f, to)
+      let buf: Uint8Array
+      if (pending) {
+        buf = await Promise.race([pending, aborted])
+        if (buf.byteLength !== width * height * 4) throw new Error('renderVideo: RGBA の大きさが違います')
+      } else {
+        drawFrame(ctx, comp, props, f, assets)
+        // 次のコマを描く間に前の画素が変わらないよう、画素は写してから渡す
+        buf = Buffer.from(canvas.data())
+      }
       if (opts.signal?.aborted) throw new RenderAbortError()
       if (stdinError) throw stdinError
       await Promise.race([
