@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCanvas } from '@napi-rs/canvas'
-import { composition, drawFrame, group, image, rect, text } from '../src/index.ts'
+import '../src/node.ts'
+import { composition, drawFrame, group, image, path, rect, text } from '../src/index.ts'
 import { noAssets, useFullBlur } from './helpers/pixels.ts'
 
 const picture = createCanvas(20, 20)
@@ -11,6 +12,12 @@ const shadow = text('AB', { ...style, blur: 8, color: '#000', translate: [3, 4] 
 const shape = rect({ x: 140, y: 100, width: 38, height: 30, fill: '#fe7654', blur: 5 })
 
 const cases = {
+  particles: group([
+    group([path('M 152.3 83 Q 167 76 157 92 Z', { fill: '#ffe' })], { blur: 2.52, opacity: 0.4 }),
+    group([path('M -4 12 L 6 9 L 3 21 Z', { fill: '#cff' })], { blur: 0.42 }),
+    group([path('M 91 270 L 101 270 L 96 280 Z', { fill: '#fff' })], { blur: 8 }),
+  ]),
+  movedPath: group([path('M -50 100 L -60 120 L -30 130 Z', { fill: '#fff', translate: [80, 0] })], { blur: 5 }),
   shadow: group([shadow, text('AB', style)]),
   edge: text('AB', { ...style, blur: 3, x: 2, y: 0 }),
   vertical: text('ABC', { ...style, vertical: true, blur: 4 }),
@@ -28,6 +35,12 @@ for (const [name, node] of Object.entries(cases)) {
       const canvas = createCanvas(360, 260)
       const ctx = canvas.getContext('2d')
       if (full) useFullBlur(canvas)
+      if (!full && name === 'particles') {
+        const Layer = canvas.constructor as new (w: number, h: number) => typeof canvas
+        canvas.constructor = class extends Layer {
+          data(): never { throw new Error('unexpected full layer readback') }
+        }
+      }
       const clip = ctx.clip.bind(ctx)
       ctx.clip = () => { clips++; clip() }
       drawFrame(ctx, comp, {}, 0, { ...noAssets, image: () => picture })
