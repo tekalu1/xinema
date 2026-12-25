@@ -49,6 +49,34 @@ function tmpdirPath() {
   return mkdtempSync(join(tmpdir(), 'xinema-export-'))
 }
 
+t('先読みの画素と通常描画を順番に渡し、失敗・中止では出力を残さない', async () => {
+  const dir = tmpdirPath()
+  try {
+    const out = join(dir, 'frames.mp4')
+    const comp = smallComp()
+    const options = { out, range: [3, 9], encoder: 'x264' } as const
+    await renderVideo(comp, {}, options)
+    const original = readFileSync(out)
+    const seen: number[] = []
+    await renderVideo(comp, {}, { ...options, framePixels(f) {
+      seen.push(f)
+      return f % 2 ? Promise.resolve(new Uint8Array(shoot(comp, {}, f).data)) : undefined
+    } })
+    assert.deepEqual(seen, [3, 4, 5, 6, 7, 8])
+    assert.deepEqual(readFileSync(out), original)
+    rmSync(out)
+    await assert.rejects(renderVideo(comp, {}, { ...options, framePixels: async () => new Uint8Array(1) }), /RGBA/)
+    const stop = new AbortController()
+    await assert.rejects(renderVideo(comp, {}, { ...options, signal: stop.signal, framePixels() {
+      stop.abort()
+      return new Promise<Uint8Array>(() => {})
+    } }), { name: 'AbortError' })
+    assert.deepEqual(readdirSync(dir), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 t('mp4 ができる（コマ数・大きさ・長さが正しい）', async () => {
   const dir = tmpdirPath()
   try {
