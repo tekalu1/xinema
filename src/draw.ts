@@ -622,6 +622,47 @@ function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, gl
   return { l, t, width, height }
 }
 
+// Skia allocates the filter surface from the destination clip. Keep the original
+// source and sampling transform: moving the image can change subpixel rounding.
+function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number) {
+  // Only the Node canvas exposes the raw premultiplied pixels without readback conversion.
+  const source = canvas as unknown as { data?: () => Uint8Array }
+  if (!source.data || !dest.getTransform || !(sigma > 0 && sigma <= 32)) return
+  const { a, b, c, d, e, f } = dest.getTransform()
+  const { width, height } = canvas
+  const bytes = source.data()
+  if (bytes.byteOffset % 4 || bytes.length !== width * height * 4) return
+  const pixels = new Uint32Array(bytes.buffer, bytes.byteOffset, width * height)
+  let left = width, right = 0, top = height, bottom = 0
+  for (let y = 0; y < height; y++) {
+    const row = y * width
+    let x = 0
+    while (x < width && !pixels[row + x]) x++
+    if (x === width) continue
+    left = Math.min(left, x)
+    top = Math.min(top, y)
+    bottom = y + 1
+    x = width
+    while (x > right && !pixels[row + x - 1]) x--
+    right = Math.max(right, x)
+  }
+  if (!right) return
+  // Allow two source pixels for interpolation, then the blur in device pixels.
+  const dx = (right - left + 4) / 2, dy = (bottom - top + 4) / 2
+  const x = (left + right) / 2, y = (top + bottom) / 2
+  const cx = a * x + c * y + e, cy = b * x + d * y + f
+  const rx = Math.abs(a) * dx + Math.abs(c) * dy + 4 * sigma + 2
+  const ry = Math.abs(b) * dx + Math.abs(d) * dy + 4 * sigma + 2
+  const x0 = Math.floor(cx - rx), y0 = Math.floor(cy - ry)
+  const w = Math.ceil(cx + rx) - x0, h = Math.ceil(cy + ry) - y0
+  if (!(w * h < dest.canvas.width * dest.canvas.height)) return
+  dest.setTransform(1, 0, 0, 1, 0, 0)
+  dest.beginPath()
+  dest.rect(x0, y0, w, h)
+  dest.clip()
+  dest.setTransform(a, b, c, d, e, f)
+}
+
 function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   if (node.type === 'effect') return drawEffect(ctx, node, env)
   const { blur = 0, rgb = 0, grain = 0, glow = 0, blend, mask } = node
@@ -652,6 +693,9 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const outW = padding ? w * width / pixelWidth : width
   const outH = padding ? h * height / pixelHeight : height
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
+  if (blur > 0 && !glow && !blend && dest.globalCompositeOperation === 'source-over' && outW === w && outH === h) {
+    clipBlur(dest, layer.canvas, blur * scale)
+  }
   if (blur > 0) dest.filter = `blur(${blur * scale}px)`
   dest.drawImage(layer.canvas, 0, 0, outW, outH)
   dest.filter = 'none'

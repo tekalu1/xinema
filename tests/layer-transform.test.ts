@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createCanvas } from '@napi-rs/canvas'
 import { composition, drawFrame, effect, group, rect, seq, series } from '../src/index.ts'
 import type { RectNode } from '../src/index.ts'
-import { noAssets } from './helpers/pixels.ts'
+import { noAssets, useFullBlur } from './helpers/pixels.ts'
 import { findChrome, runInChrome } from './helpers/chrome.ts'
 
 const white = rect({ x: -70, y: -10, width: 140, height: 180, fill: '#fff' })
@@ -24,6 +24,8 @@ function render(node: ReturnType<typeof group>, scale = 1, fixed = false) {
   if (fixed) {
     const identity = ctx.getTransform()
     ctx.getTransform = () => identity
+    // The mocked matrix cannot be used to place a device-space clip.
+    useFullBlur(ctx.canvas)
   }
   drawFrame(ctx, comp, {}, 0, noAssets, { scale })
   return ctx.getImageData(0, 0, 100 * scale, 100 * scale)
