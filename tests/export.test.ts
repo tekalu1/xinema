@@ -77,6 +77,28 @@ t('先読みの画素と通常描画を順番に渡し、失敗・中止では�
   }
 })
 
+test('書き出し中にも先読み済みの画素を回収できる', { skip: !haveFfmpeg || !global.gc }, async () => {
+  const dir = tmpdirPath()
+  try {
+    const frames: WeakRef<Uint8Array>[] = []
+    await renderVideo(smallComp(), {}, {
+      out: join(dir, 'frames.mp4'), range: [0, 12], encoder: 'x264',
+      async framePixels(f) {
+        if (f === 10) {
+          await new Promise<void>(resolve => setImmediate(resolve))
+          global.gc!()
+          assert.ok(frames.some(ref => !ref.deref()))
+        }
+        const pixels = new Uint8Array(160 * 90 * 4)
+        frames.push(new WeakRef(pixels))
+        return pixels
+      },
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 t('mp4 ができる（コマ数・大きさ・長さが正しい）', async () => {
   const dir = tmpdirPath()
   try {

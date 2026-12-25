@@ -198,7 +198,10 @@ export async function renderVideo<P>(comp: Composition<P>, props: P, opts: Rende
       const pending = !assets.needsPrepare && !assets.failures.length && opts.framePixels?.(f, to)
       let buf: Uint8Array
       if (pending) {
-        buf = await Promise.race([pending, aborted])
+        // 中止待ちの Promise は書き出しの最後まで race の結果を保持する。
+        // 完了だけを競わせ、画素は元の Promise から受け取る。
+        await Promise.race([pending.then(() => {}), aborted])
+        buf = await pending
         if (buf.byteLength !== width * height * 4) throw new Error('renderVideo: RGBA の大きさが違います')
       } else {
         drawFrame(ctx, comp, props, f, assets)
