@@ -1,9 +1,16 @@
-import { createCanvas, loadImage } from '@napi-rs/canvas'
+import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas'
 import type { Composition } from '../../src/index.ts'
 import { compositionMeta, drawFrame } from '../../src/index.ts'
 import type { AssetStore, Canvas2D } from '../../src/index.ts'
 
 export const noAssets: AssetStore = { image: () => undefined, video: () => undefined }
+
+// Reference renderer: offscreen layers without raw pixels always use the full filter surface.
+export function useFullBlur(canvas: Canvas) {
+  const Layer = canvas.constructor as new (w: number, h: number) => typeof canvas
+  canvas.constructor = class extends Layer {}
+  Object.defineProperty(canvas.constructor.prototype, 'data', { value: undefined })
+}
 
 export type Shot = {
   width: number
