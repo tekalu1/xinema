@@ -622,15 +622,22 @@ function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, gl
   return { l, t, width, height }
 }
 
-// Skia allocates the filter surface from the destination clip. Keep the original
-// source and sampling transform: moving the image can change subpixel rounding.
-function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number) {
-  // Only the Node canvas exposes the raw premultiplied pixels without readback conversion.
-  const source = canvas as unknown as { data?: () => Uint8Array }
-  if (!source.data || !dest.getTransform || !(sigma > 0 && sigma <= 32)) return
-  const { a, b, c, d, e, f } = dest.getTransform()
-  const { width, height } = canvas
-  const bytes = source.data()
+// A single filled path already in layer pixels needs no full-frame readback.
+// Skia's bounds include the control points. Allow extra pixels for antialiasing.
+function fillBounds(node: DrawNode) {
+  if (node.type !== 'group' || node.children.length !== 1 || node.view || node.translate ||
+      node.rotate || node.scale || node.mask || node.rgb || node.grain) return
+  const p = node.children[0]
+  if (p?.type !== 'path' || p.stroke || p.shadow || p.viewBox || p.x || p.y ||
+      p.translate || p.scale || p.rotate || p.blur || p.glow || p.grain || p.rgb || p.mask || p.blend) return
+  const shape = pathOf(p.d) as { getBounds?(): [number, number, number, number] }
+  const bounds = shape.getBounds?.()
+  if (!bounds || !bounds.every(Number.isFinite)) return
+  const [l, t, r, b] = bounds
+  return { left: Math.floor(l) - 2, top: Math.floor(t) - 2, right: Math.ceil(r) + 2, bottom: Math.ceil(b) + 2 }
+}
+
+function pixelBounds(bytes: Uint8Array, width: number, height: number) {
   if (bytes.byteOffset % 4 || bytes.length !== width * height * 4) return
   const pixels = new Uint32Array(bytes.buffer, bytes.byteOffset, width * height)
   let left = width, right = 0, top = height, bottom = 0
@@ -647,6 +654,20 @@ function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sig
     right = Math.max(right, x)
   }
   if (!right) return
+  return { left, right, top, bottom }
+}
+
+// Skia allocates the filter surface from the destination clip. Keep the original
+// source and sampling transform: moving the image can change subpixel rounding.
+function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number, path?: DrawNode) {
+  const source = canvas as unknown as { data?: () => Uint8Array }
+  if (!source.data || !dest.getTransform || !(sigma > 0 && sigma <= 32)) return
+  const { width, height } = canvas
+  const bounds = (path && fillBounds(path)) ?? pixelBounds(source.data(), width, height)
+  if (!bounds) return
+  const { left, right, top, bottom } = bounds
+  if (right <= 0 || bottom <= 0 || left >= width || top >= height) return 'empty'
+  const { a, b, c, d, e, f } = dest.getTransform()
   // Allow two source pixels for interpolation, then the blur in device pixels.
   const dx = (right - left + 4) / 2, dy = (bottom - top + 4) / 2
   const x = (left + right) / 2, y = (top + bottom) / 2
@@ -694,7 +715,10 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const outH = padding ? h * height / pixelHeight : height
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
   if (blur > 0 && !glow && !blend && dest.globalCompositeOperation === 'source-over' && outW === w && outH === h) {
-    clipBlur(dest, layer.canvas, blur * scale)
+    if (clipBlur(dest, layer.canvas, blur * scale, !padding && scale === 1 ? node : undefined) === 'empty') {
+      dest.restore()
+      return
+    }
   }
   if (blur > 0) dest.filter = `blur(${blur * scale}px)`
   dest.drawImage(layer.canvas, 0, 0, outW, outH)
