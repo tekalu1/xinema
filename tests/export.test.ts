@@ -1,6 +1,8 @@
 // 書き出し（renderVideo・joinChunks）の試験。ffmpeg・ffprobe が無い環境では飛ばす。
 // 場面は小さく短く（160×90・数十コマ）。音は ffmpeg の sine で試験の中で作る。
 import { test } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -72,6 +74,30 @@ t('先読みの画素と通常描画を順番に渡し、失敗・中止では�
       return new Promise<Uint8Array>(() => {})
     } }), { name: 'AbortError' })
     assert.deepEqual(readdirSync(dir), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+t('書き出し中にも先読み済みの画素を回収できる', async () => {
+  setFlagsFromString('--expose-gc')
+  const collect: () => void = runInNewContext('gc')
+  const dir = tmpdirPath()
+  try {
+    const frames: WeakRef<Uint8Array>[] = []
+    await renderVideo(smallComp(), {}, {
+      out: join(dir, 'frames.mp4'), range: [0, 12], encoder: 'x264',
+      async framePixels(f) {
+        if (f === 10) {
+          await new Promise<void>(resolve => setImmediate(resolve))
+          collect()
+          assert.ok(frames.some(ref => !ref.deref()))
+        }
+        const pixels = new Uint8Array(160 * 90 * 4)
+        frames.push(new WeakRef(pixels))
+        return pixels
+      },
+    })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
