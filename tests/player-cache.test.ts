@@ -30,9 +30,15 @@ const result = {}
 try {
   const hasVideo = new URLSearchParams(location.search).get('video') === '1'
   const loads = { image: [], video: [], audioFetch: [] }
-  const slow = {} // src → 読み込みを遅らせる ms
+  let release, started
+  const slow = new Promise(resolve => { release = resolve })
+  const loading = new Promise(resolve => { started = resolve })
   const platform = {
-    async loadImage(src) { loads.image.push(src); if (slow[src]) await wait(slow[src]); return browserPlatform.loadImage(src) },
+    async loadImage(src) {
+      loads.image.push(src)
+      if (src === '/slow.png') { started(); await slow }
+      return browserPlatform.loadImage(src)
+    },
     loadFont: (f) => browserPlatform.loadFont(f),
     loadVideo: (src) => (loads.video.push(src), browserPlatform.loadVideo(src)),
   }
@@ -80,18 +86,36 @@ try {
   result.dropThenBack = { image: [...loads.image], video: [...loads.video], audioFetch: [...loads.audioFetch], videosAfterDrop, videosBack: document.querySelectorAll('video').length }
 
   // 4. 読み込み中も前のコマを出し続ける（読み終えるまで前の絵・前の props のまま、コマは進む）
-  slow['/slow.png'] = 400
+  // 時計を手で進め、動画の準備を含む描画完了を待ってから次へ進む。
+  let now = performance.now()
+  let tick
+  const raf = window.requestAnimationFrame
+  window.requestAnimationFrame = fn => { tick = fn; return 1 }
+  performance.now = () => now
   const drawn = []
-  pl.on('frame', (f) => drawn.push(f))
+  let painted
+  pl.on('frame', f => { drawn.push(f); painted?.() })
+  const nextPaint = () => new Promise(resolve => { painted = resolve })
+  const first = nextPaint()
   pl.play()
-  await wait(100)
-  drawn.length = 0
+  await first
   const pending = pl.setProps({ ...base, bg: '/slow.png', color: '#ff00ff' })
-  await wait(250)
-  const during = { drawn: drawn.length, px: pixel(canvas, 8, 8), bgFrom: pixel(canvas, 12, 12) }
+  await loading
+  drawn.length = 0
+  for (let i = 0; i < 3; i++) {
+    const paint = nextPaint()
+    now += 50
+    tick(now)
+    await paint
+  }
+  const during = { drawn: new Set(drawn).size, px: pixel(canvas, 8, 8), bgFrom: pixel(canvas, 12, 12) }
+  const switched = nextPaint()
+  release()
   await pending
-  await wait(100)
+  await switched
   pl.pause()
+  window.requestAnimationFrame = raf
+  delete performance.now
   result.whileLoading = { during, after: pixel(canvas, 12, 12), corner: pixel(canvas, 1, 1), slowLoads: loads.image.filter((s) => s === '/slow.png').length }
 
   // 5. 失敗は覚えない: 読めなかった画像は、次の setProps で読み直す
