@@ -280,6 +280,27 @@ function toPiece(sub: Sub): PathPiece {
   return { d, length }
 }
 
+/** 制御点まで含めた保守的な外接枠。曲線の実際の膨らみは制御点の内側にある。 */
+export function pathBounds(d: string): readonly [number, number, number, number] | undefined {
+  let left = Infinity
+  let top = Infinity
+  let right = -Infinity
+  let bottom = -Infinity
+  const add = (x: number, y: number) => {
+    left = Math.min(left, x)
+    top = Math.min(top, y)
+    right = Math.max(right, x)
+    bottom = Math.max(bottom, y)
+  }
+  for (const sub of parse(d)) {
+    add(sub.sx, sub.sy)
+    for (const seg of sub.segs) {
+      for (let i = 1; i < seg.length; i += 2) add(seg[i] as number, seg[i + 1] as number)
+    }
+  }
+  return Number.isFinite(left) ? [left, top, right, bottom] : undefined
+}
+
 const cache = new Map<string, readonly PathPiece[]>()
 
 /** path を始点ごとの線に分ける。同じ `d` は覚えておく。 */

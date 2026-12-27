@@ -2,7 +2,7 @@
 import type { Composition } from './composition.ts'
 import { compositionMeta, resolveFrame } from './composition.ts'
 import type { DrawNode, EffectNode, GroupView, ImageNode, LinearGradient, ModelNode, Paint, PathNode, RadialGradient, RectNode, TextNode, VideoNode, Common } from './nodes.ts'
-import { pathPieces } from './path-length.ts'
+import { pathBounds, pathPieces } from './path-length.ts'
 import type { AssetStore } from './assets.ts'
 import { modelTimeAt, videoTimeAt } from './assets.ts'
 
@@ -622,19 +622,85 @@ function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, gl
   return { l, t, width, height }
 }
 
-// A single filled path already in layer pixels needs no full-frame readback.
-// Skia's bounds include the control points. Allow extra pixels for antialiasing.
-function fillBounds(node: DrawNode) {
-  if (node.type !== 'group' || node.children.length !== 1 || node.view || node.translate ||
-      node.rotate || node.scale || node.mask || node.rgb || node.grain) return
+// A single filled path needs no full-frame readback. The bounds include the control
+// points (conservative for curves). Allow extra pixels for antialiasing.
+function fillBounds(node: DrawNode, env?: Env) {
+  if (node.type !== 'group' || node.children.length !== 1 || node.view || node.mask || node.rgb || node.grain) return
   const p = node.children[0]
   if (p?.type !== 'path' || p.stroke || p.shadow || p.viewBox || p.x || p.y ||
       p.translate || p.scale || p.rotate || p.blur || p.glow || p.grain || p.rgb || p.mask || p.blend) return
-  const shape = pathOf(p.d) as { getBounds?(): [number, number, number, number] }
-  const bounds = shape.getBounds?.()
+  const bounds = pathBounds(p.d)
   if (!bounds || !bounds.every(Number.isFinite)) return
-  const [l, t, r, b] = bounds
+  let [l, t, r, b] = bounds
+  const [sx, sy] = node.scale === undefined ? [1, 1] : typeof node.scale === 'number' ? [node.scale, node.scale] : node.scale
+  const rotate = node.rotate ?? 0
+  if (node.translate || rotate || sx !== 1 || sy !== 1) {
+    if ((rotate || sx !== 1 || sy !== 1) && !node.origin && !env) return
+    const [fx, fy] = node.origin ?? [0.5, 0.5]
+    const ox = (env?.width ?? 0) * fx
+    const oy = (env?.height ?? 0) * fy
+    const tx = node.translate?.[0] ?? 0
+    const ty = node.translate?.[1] ?? 0
+    const cos = Math.cos((rotate * Math.PI) / 180)
+    const sin = Math.sin((rotate * Math.PI) / 180)
+    const points = [[l, t], [r, t], [l, b], [r, b]].map(([x = 0, y = 0]) => {
+      const dx = x - ox
+      const dy = y - oy
+      return [tx + ox + cos * sx * dx - sin * sy * dy, ty + oy + sin * sx * dx + cos * sy * dy]
+    })
+    l = Math.min(...points.map((p) => p[0] ?? 0))
+    r = Math.max(...points.map((p) => p[0] ?? 0))
+    t = Math.min(...points.map((p) => p[1] ?? 0))
+    b = Math.max(...points.map((p) => p[1] ?? 0))
+  }
   return { left: Math.floor(l) - 2, top: Math.floor(t) - 2, right: Math.ceil(r) + 2, bottom: Math.ceil(b) + 2 }
+}
+
+// Margins in layer pixels needed for output spreading beyond the content. Blur is
+// in destination pixels, so use the inverse destination transform as layerPadding does.
+function effectMargins(dest: CanvasRenderingContext2D, env: Env, blur: number, glow: number, rgb: number) {
+  const { pixelWidth: w, pixelHeight: h, scale } = env
+  const m = dest.getTransform?.()
+  const det = m ? m.a * m.d - m.b * m.c : 0
+  const a = m && det ? (w / env.width) * m.d / det : 1
+  const b = m && det ? -(h / env.height) * m.b / det : 0
+  const c = m && det ? -(w / env.width) * m.c / det : 0
+  const d = m && det ? (h / env.height) * m.a / det : 1
+  const halo = glow > 0 ? 3 * (blur + glow / 2) * scale + 4 : 0
+  return {
+    x: 2 + Math.abs(rgb) * scale + Math.max(halo, 4 * blur * scale * (Math.abs(a) + Math.abs(c)) + 2),
+    y: 2 + Math.max(halo, 4 * blur * scale * (Math.abs(b) + Math.abs(d)) + 2),
+  }
+}
+
+// Crop a layer to the known content plus the filter halo. Cropping starts on an
+// integer layer pixel, preserving the subpixel phase of the original layer grid.
+function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blur: number, glow: number, rgb: number, frame: { l: number; t: number; width: number; height: number }) {
+  const bounds = fillBounds(node, env)
+  if (!bounds) return
+  const margin = effectMargins(dest, env, blur, glow, rgb)
+  const x0 = frame.l + bounds.left * env.scale - margin.x
+  const y0 = frame.t + bounds.top * env.scale - margin.y
+  const x1 = frame.l + bounds.right * env.scale + margin.x
+  const y1 = frame.t + bounds.bottom * env.scale + margin.y
+  const left = Math.max(0, Math.floor(x0))
+  const top = Math.max(0, Math.floor(y0))
+  const right = Math.min(frame.width, Math.ceil(x1))
+  const bottom = Math.min(frame.height, Math.ceil(y1))
+  if (right <= left || bottom <= top) return 'empty' as const
+  if (left === 0 && top === 0 && right === frame.width && bottom === frame.height) return
+  return {
+    x: left,
+    y: top,
+    width: right - left,
+    height: bottom - top,
+    content: {
+      left: frame.l + bounds.left * env.scale - left,
+      top: frame.t + bounds.top * env.scale - top,
+      right: frame.l + bounds.right * env.scale - left,
+      bottom: frame.t + bounds.bottom * env.scale - top,
+    },
+  }
 }
 
 function pixelBounds(bytes: Uint8Array, width: number, height: number) {
@@ -659,11 +725,11 @@ function pixelBounds(bytes: Uint8Array, width: number, height: number) {
 
 // Skia allocates the filter surface from the destination clip. Keep the original
 // source and sampling transform: moving the image can change subpixel rounding.
-function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number, path?: DrawNode) {
+function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number, path?: DrawNode, env?: Env, known?: { left: number; top: number; right: number; bottom: number }) {
   const source = canvas as unknown as { data?: () => Uint8Array }
   if (!source.data || !dest.getTransform || !(sigma > 0 && sigma <= 32)) return
   const { width, height } = canvas
-  const bounds = (path && fillBounds(path)) ?? pixelBounds(source.data(), width, height)
+  const bounds = known ?? (path && fillBounds(path, env)) ?? pixelBounds(source.data(), width, height)
   if (!bounds) return
   const { left, right, top, bottom } = bounds
   if (right <= 0 || bottom <= 0 || left >= width || top >= height) return 'empty'
@@ -693,29 +759,40 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const dest = ctx as unknown as CanvasRenderingContext2D
   // drawEffect requires the original frame size and origin. Only scan on expansion.
   const expansion = layerPadding(dest, env, blur, glow, rgb)
-  const padding = expansion && !hasFrameEffect(node) ? expansion : undefined
-  const { l = 0, t = 0, width: w = pixelWidth, height: h = pixelHeight } = padding ?? {}
-  const layer = layerFor(ctx, w, h)
-  drawScaled(layer as unknown as Canvas2D, env, l, t, () => drawContent(layer as unknown as Canvas2D, node, env))
+  const frameEffect = hasFrameEffect(node)
+  const padding = expansion && !frameEffect ? expansion : undefined
+  const full = padding ?? { l: 0, t: 0, width: pixelWidth, height: pixelHeight }
+  const crop = frameEffect || blend || glow ? undefined : layerCrop(dest, env, node, blur, glow, rgb, full)
+  if (crop === 'empty') return
+  const { l, t, width: w, height: h } = full
+  const ox = crop ? crop.x : 0
+  const oy = crop ? crop.y : 0
+  const cw = crop ? crop.width : w
+  const ch = crop ? crop.height : h
+  const layer = layerFor(ctx, cw, ch)
+  drawScaled(layer as unknown as Canvas2D, env, l - ox, t - oy, () => drawContent(layer as unknown as Canvas2D, node, env))
   if (mask) {
     // Draw the mask on its own layer, then keep (or, inverted, remove) the content where the mask has alpha.
-    const stencil = layerFor(ctx, w, h, 1)
-    drawScaled(stencil as unknown as Canvas2D, env, l, t, () => drawNode(stencil as unknown as Canvas2D, mask, env))
+    const stencil = layerFor(ctx, cw, ch, 1)
+    drawScaled(stencil as unknown as Canvas2D, env, l - ox, t - oy, () => drawNode(stencil as unknown as Canvas2D, mask, env))
     layer.save()
     layer.globalCompositeOperation = node.maskInvert ? 'destination-out' : 'destination-in'
     layer.drawImage(stencil.canvas, 0, 0)
     layer.restore()
   }
-  if (rgb) applyChroma(layer, w, h, Math.min(pixelWidth - 1, Math.abs(rgb * scale)), true)
-  const grid = padding ? { x: l, y: t, w: pixelWidth, h: pixelHeight } : undefined
-  if (grain > 0) applyGrain(layer, w, h, grain / 100, frame, true, width, height, grid)
+  if (rgb) applyChroma(layer, cw, ch, Math.min(pixelWidth - 1, Math.abs(rgb * scale)), true)
+  const grid = padding || crop ? { x: l + ox, y: t + oy, w: pixelWidth, h: pixelHeight } : undefined
+  if (grain > 0) applyGrain(layer, cw, ch, grain / 100, frame, true, width, height, grid)
   dest.save()
   if (padding) dest.translate(-l * width / pixelWidth, -t * height / pixelHeight)
-  const outW = padding ? w * width / pixelWidth : width
-  const outH = padding ? h * height / pixelHeight : height
+  const unitX = width / pixelWidth
+  const unitY = height / pixelHeight
+  if (crop) dest.translate(ox * unitX, oy * unitY)
+  const outW = cw * unitX
+  const outH = ch * unitY
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
-  if (blur > 0 && !glow && !blend && dest.globalCompositeOperation === 'source-over' && outW === w && outH === h) {
-    if (clipBlur(dest, layer.canvas, blur * scale, !padding && scale === 1 ? node : undefined) === 'empty') {
+  if (blur > 0 && !glow && !blend && dest.globalCompositeOperation === 'source-over' && unitX === 1 && unitY === 1) {
+    if (clipBlur(dest, layer.canvas, blur * scale, !crop && !padding && scale === 1 ? node : undefined, env, crop?.content) === 'empty') {
       dest.restore()
       return
     }
@@ -723,7 +800,7 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   if (blur > 0) dest.filter = `blur(${blur * scale}px)`
   dest.drawImage(layer.canvas, 0, 0, outW, outH)
   dest.filter = 'none'
-  if (glow > 0) applyBloom(dest, layer.canvas, w, h, glow / 100, ((blur + glow / 2) / 4) * scale, outW, outH, grid)
+  if (glow > 0) applyBloom(dest, layer.canvas, cw, ch, glow / 100, ((blur + glow / 2) / 4) * scale, outW, outH, grid)
   dest.restore()
 }
 

@@ -52,3 +52,42 @@ for (const [name, node] of Object.entries(cases)) {
     assert.ok(clips > 0)
   })
 }
+
+test('blurred particles in transformed groups allocate only their small work areas', () => {
+  const particles = Array.from({ length: 30 }, (_, i) => {
+    const x = 40 + (i % 6) * 43
+    const y = 30 + Math.floor(i / 6) * 38
+    return group([path(`M ${x} ${y} L ${x + 9} ${y + 2} L ${x + 4} ${y + 12} Z`, { fill: '#fff' })], { blur: 2 + (i % 7) })
+  })
+  const node = group([group(particles, { rotate: 21, scale: 1.35, translate: [22, 9] })])
+  const comp = composition({ width: 360, height: 260, fps: 30, duration: 1, render: () => node })
+  const canvas = createCanvas(360, 260)
+  const ctx = canvas.getContext('2d')
+  let surfaces = 0
+  let pixels = 0
+  const Layer = canvas.constructor as new (w: number, h: number) => typeof canvas
+  canvas.constructor = class extends Layer {
+    constructor(w: number, h: number) {
+      super(w, h)
+      surfaces++
+      pixels += w * h
+    }
+  }
+  drawFrame(ctx, comp, {}, 0, noAssets)
+  assert.equal(surfaces, 30)
+  assert.ok(pixels < 300_000, `layer pixels: ${pixels}`)
+})
+
+test('cropping keeps a distant rotated blurred path pixel-exact', () => {
+  const speck = path('M -1240 880 L -1224 884 L -1224 892 L -1240 895 L -1256 892 L -1256 884 Z', { fill: 'rgba(255,255,255,0.8)' })
+  const effect = { blur: 5, rotate: -11, origin: [-0.6, 0.8] as [number, number], translate: [1400, -1000] as [number, number] }
+  const wrap = (children: Parameters<typeof group>[0]) => group([group(children, effect)], { rotate: 21, scale: 1.35, translate: [22, 9] })
+  const render = (node: ReturnType<typeof wrap>) => {
+    const comp = composition({ width: 360, height: 260, fps: 30, duration: 1, background: '#123456', render: () => node })
+    const canvas = createCanvas(360, 260)
+    drawFrame(canvas.getContext('2d'), comp, {}, 0, noAssets)
+    return Buffer.from(canvas.data())
+  }
+  const transparent = rect({ width: 360, height: 260, fill: 'rgba(0,0,0,0)' })
+  assert.ok(render(wrap([speck])).equals(render(wrap([speck, transparent]))))
+})
