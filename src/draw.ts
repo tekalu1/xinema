@@ -692,8 +692,8 @@ function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blu
   return {
     x: left,
     y: top,
-    width: right - left,
-    height: bottom - top,
+    width: Math.min(frame.width - left, Math.ceil((right - left) / 16) * 16),
+    height: Math.min(frame.height - top, Math.ceil((bottom - top) / 16) * 16),
     content: {
       left: frame.l + bounds.left * env.scale - left,
       top: frame.t + bounds.top * env.scale - top,

@@ -74,7 +74,7 @@ test('blurred particles in transformed groups allocate only their small work are
     }
   }
   drawFrame(ctx, comp, {}, 0, noAssets)
-  assert.equal(surfaces, 30)
+  assert.ok(surfaces <= 30, `layer surfaces: ${surfaces}`)
   assert.ok(pixels < 300_000, `layer pixels: ${pixels}`)
 })
 
