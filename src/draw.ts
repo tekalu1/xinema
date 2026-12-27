@@ -191,12 +191,10 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
   return { x: n.x ?? 0, y: n.y ?? 0, w: n.width ?? env.width, h: n.height ?? env.height }
 }
 
-// Reuse transparent layers per destination, including nested groups. Keep recent sizes:
-// animated blur radii otherwise make one-slot caches oscillate and allocate every frame.
+// Reuse transparent layers per destination, including nested groups.
 // Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom,
 // 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4, 7: the picture of a group `view`.
-const layers = new WeakMap<Canvas2D, Map<number, { ctx: CanvasRenderingContext2D; width: number; height: number; pixels: number }[]>>()
-const layerPixelBudget = 24 * 1024 * 1024
+const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 
 function createOffscreen(ctx: Canvas2D, width: number, height: number, willReadFrequently = false): CanvasRenderingContext2D {
@@ -212,30 +210,17 @@ function createOffscreen(ctx: Canvas2D, width: number, height: number, willReadF
 }
 
 function layerFor(ctx: Canvas2D, width: number, height: number, slot = 0) {
-  const slots: Map<number, { ctx: CanvasRenderingContext2D; width: number; height: number; pixels: number }[]> = layers.get(ctx) ?? new Map()
+  const slots = layers.get(ctx) ?? []
   layers.set(ctx, slots)
-  const pool = slots.get(slot) ?? []
-  slots.set(slot, pool)
-  const found = pool.findIndex((entry) => entry.width === width && entry.height === height)
-  let layer: CanvasRenderingContext2D
-  if (found >= 0) {
-    const [entry] = pool.splice(found, 1)
-    pool.push(entry!)
-    layer = entry!.ctx
+  let layer = slots[slot]
+  if (!layer || layer.canvas.width !== width || layer.canvas.height !== height) {
+    layer = createOffscreen(ctx, width, height)
+    slots[slot] = layer
+  } else {
     layer.globalCompositeOperation = 'source-over'
     layer.globalAlpha = 1
     layer.filter = 'none'
-    layer.clearRect(0, 0, entry!.width, entry!.height)
-  } else {
-    layer = createOffscreen(ctx, width, height)
-    pool.push({ ctx: layer, width, height, pixels: width * height })
-    let pixels = pool.reduce((sum, entry) => sum + entry.pixels, 0)
-    while (pool.length > 1 && pixels > layerPixelBudget) {
-      const old = pool.shift()!
-      old.ctx.canvas.width = 0
-      old.ctx.canvas.height = 0
-      pixels -= old.pixels
-    }
+    layer.clearRect(0, 0, width, height)
   }
   return layer
 }
@@ -630,8 +615,8 @@ function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, gl
   const pad = (v: number) => Math.max(0, Math.ceil(v / step) * step)
   const l = pad(left + padX)
   const t = pad(top + padY)
-  const width = Math.ceil((w + l + pad(right + padX)) / 16) * 16
-  const height = Math.ceil((h + t + pad(bottom + padY)) / 16) * 16
+  const width = w + l + pad(right + padX)
+  const height = h + t + pad(bottom + padY)
   // Fall back to the original frame for extreme zooms (64 MiB per RGBA surface).
   if (!(width <= 8192 && height <= 8192 && width * height <= Math.min(16 * w * h, 2 ** 24))) return
   return { l, t, width, height }
@@ -707,8 +692,8 @@ function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blu
   return {
     x: left,
     y: top,
-    width: Math.min(frame.width - left, Math.ceil((right - left) / 16) * 16),
-    height: Math.min(frame.height - top, Math.ceil((bottom - top) / 16) * 16),
+    width: right - left,
+    height: bottom - top,
     content: {
       left: frame.l + bounds.left * env.scale - left,
       top: frame.t + bounds.top * env.scale - top,

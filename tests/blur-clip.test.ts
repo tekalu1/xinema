@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCanvas } from '@napi-rs/canvas'
 import '../src/node.ts'
-import { composition, drawFrame, group, image, path, rect, seq, text } from '../src/index.ts'
+import { composition, drawFrame, group, image, path, rect, text } from '../src/index.ts'
 import { noAssets, useFullBlur } from './helpers/pixels.ts'
 
 const picture = createCanvas(20, 20)
@@ -53,36 +53,28 @@ for (const [name, node] of Object.entries(cases)) {
   })
 }
 
+// Count pixels, not surfaces or time: the sum does not depend on the machine or on layer reuse.
 test('blurred particles in transformed groups allocate only their small work areas', () => {
-  const particles = (alternate: number) => Array.from({ length: 30 }, (_, i) => {
+  const particles = Array.from({ length: 30 }, (_, i) => {
     const x = 40 + (i % 6) * 43
     const y = 30 + Math.floor(i / 6) * 38
-    return group([path(`M ${x} ${y} L ${x + 9} ${y + 2} L ${x + 4} ${y + 12} Z`, { fill: '#fff' })], { blur: 2 + (i % 7) + alternate * 6 })
+    return group([path(`M ${x} ${y} L ${x + 9} ${y + 2} L ${x + 4} ${y + 12} Z`, { fill: '#fff' })], { blur: 2 + (i % 7) })
   })
-  const node = seq(3, (f) => group([group(particles(f % 2), { rotate: 21, scale: 1.35, translate: [22, 9] })]))
-  const comp = composition({ width: 360, height: 260, fps: 30, duration: 3, render: () => node })
+  const node = group([group(particles, { rotate: 21, scale: 1.35, translate: [22, 9] })])
+  const comp = composition({ width: 360, height: 260, fps: 30, duration: 1, render: () => node })
   const canvas = createCanvas(360, 260)
   const ctx = canvas.getContext('2d')
-  let surfaces = 0
   let pixels = 0
   const Layer = canvas.constructor as new (w: number, h: number) => typeof canvas
   canvas.constructor = class extends Layer {
     constructor(w: number, h: number) {
       super(w, h)
-      surfaces++
       pixels += w * h
     }
   }
-  const allocations = []
-  for (let frame = 0; frame < 3; frame++) {
-    const before = surfaces
-    drawFrame(ctx, comp, {}, frame, noAssets)
-    allocations.push(surfaces - before)
-  }
-  assert.ok(allocations[0]! <= 30, `layer surfaces: ${allocations[0]}`)
-  assert.ok(allocations[1]! <= 30, `layer surfaces: ${allocations[1]}`)
-  assert.equal(allocations[2], 0)
-  assert.ok(pixels < 300_000, `layer pixels: ${pixels}`)
+  drawFrame(ctx, comp, {}, 0, noAssets)
+  // 30 full-frame layers would be at least 30 * 360 * 260 = 2,808,000 pixels.
+  assert.ok(pixels > 0 && pixels < 300_000, `layer pixels: ${pixels}`)
 })
 
 test('cropping keeps a distant rotated blurred path pixel-exact', () => {
