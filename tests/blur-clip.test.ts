@@ -79,7 +79,7 @@ test('blurred particles in transformed groups allocate only their small work are
 
 // A reduced scale rounds the layer size, so layers are pasted slightly off 1:1.
 test('cropping keeps a blurred path pixel-exact when the scale rounds the layer size', () => {
-  const wave = path('M -192 794 L 576 761 L 960 718 L 1190 697 L 1382 683 L 1632 648 L 2112 632 L 2112 1188 L -192 1188 Z', { fill: '#fff' })
+  const wave = path('M -200 800 L 300 760 L 800 730 L 1100 700 L 1400 680 L 1700 650 L 2120 630 L 2120 1200 L -200 1200 Z', { fill: '#fff' })
   const render = (children: Parameters<typeof group>[0]) => {
     const comp = composition({ width: 1920, height: 1080, fps: 30, duration: 1, background: '#123456', render: () => group(children, { blur: 5 }) })
     // The layer is 499x281 (1920x1080 at 0.26), pasted at 1.0004 of its size.
