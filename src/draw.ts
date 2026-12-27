@@ -678,6 +678,11 @@ function effectMargins(dest: CanvasRenderingContext2D, env: Env, blur: number, g
 function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blur: number, glow: number, rgb: number, frame: { l: number; t: number; width: number; height: number }) {
   const bounds = fillBounds(node, env)
   if (!bounds) return
+  // Skia picks its sampling by image size when an upright paste is slightly off 1:1 (a rounded
+  // `view` layer, for example), so a cropped layer can land a pixel aside. Keep the full layer there.
+  const m = dest.getTransform?.()
+  const nearUnit = (s: number) => Math.abs(Math.abs(s) - 1) > 1e-6 && Math.abs(Math.abs(s) - 1) < 0.01
+  if (!m || (!m.b && !m.c && (nearUnit((m.a * env.width) / env.pixelWidth) || nearUnit((m.d * env.height) / env.pixelHeight)))) return
   const margin = effectMargins(dest, env, blur, glow, rgb)
   const x0 = frame.l + bounds.left * env.scale - margin.x
   const y0 = frame.t + bounds.top * env.scale - margin.y

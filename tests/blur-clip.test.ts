@@ -77,6 +77,20 @@ test('blurred particles in transformed groups allocate only their small work are
   assert.ok(pixels > 0 && pixels < 300_000, `layer pixels: ${pixels}`)
 })
 
+// A reduced scale rounds the layer size, so layers are pasted slightly off 1:1.
+test('cropping keeps a blurred path pixel-exact when the scale rounds the layer size', () => {
+  const wave = path('M -192 794 L 576 761 L 960 718 L 1190 697 L 1382 683 L 1632 648 L 2112 632 L 2112 1188 L -192 1188 Z', { fill: '#fff' })
+  const render = (children: Parameters<typeof group>[0]) => {
+    const comp = composition({ width: 1920, height: 1080, fps: 30, duration: 1, background: '#123456', render: () => group(children, { blur: 5 }) })
+    // The layer is 499x281 (1920x1080 at 0.26), pasted at 1.0004 of its size.
+    const canvas = createCanvas(499, 281)
+    drawFrame(canvas.getContext('2d'), comp, {}, 0, noAssets, { scale: 0.26 })
+    return Buffer.from(canvas.data())
+  }
+  const transparent = rect({ width: 1920, height: 1080, fill: 'rgba(0,0,0,0)' })
+  assert.ok(render([wave]).equals(render([wave, transparent])))
+})
+
 test('cropping keeps a distant rotated blurred path pixel-exact', () => {
   const speck = path('M -1240 880 L -1224 884 L -1224 892 L -1240 895 L -1256 892 L -1256 884 Z', { fill: 'rgba(255,255,255,0.8)' })
   const effect = { blur: 5, rotate: -11, origin: [-0.6, 0.8] as [number, number], translate: [1400, -1000] as [number, number] }
