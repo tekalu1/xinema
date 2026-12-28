@@ -104,3 +104,24 @@ test('cropping keeps a distant rotated blurred path pixel-exact', () => {
   const transparent = rect({ width: 360, height: 260, fill: 'rgba(0,0,0,0)' })
   assert.ok(render(wrap([speck])).equals(render(wrap([speck, transparent]))))
 })
+
+// Cropped layers come in many sizes. Replaced ones are kept, so drawing the same sizes again is free.
+test('layers of changing sizes are not allocated again on the next draw', () => {
+  const tiles = Array.from({ length: 24 }, (_, i) =>
+    group([path(`M ${10 + (i % 6) * 55} ${12 + Math.floor(i / 6) * 60} h ${8 + i} l -4 ${9 + (i % 5) * 4} Z`, { fill: '#fff' })], { blur: 2 }))
+  const comp = composition({ width: 360, height: 260, fps: 30, duration: 1, render: () => group(tiles) })
+  const canvas = createCanvas(360, 260)
+  const ctx = canvas.getContext('2d')
+  let pixels = 0
+  const Layer = canvas.constructor as new (w: number, h: number) => typeof canvas
+  canvas.constructor = class extends Layer {
+    constructor(w: number, h: number) {
+      super(w, h)
+      pixels += w * h
+    }
+  }
+  drawFrame(ctx, comp, {}, 0, noAssets)
+  const first = pixels
+  drawFrame(ctx, comp, {}, 0, noAssets)
+  assert.ok(first > 0 && pixels - first < first / 10, `layer pixels: ${first}, then ${pixels - first}`)
+})
