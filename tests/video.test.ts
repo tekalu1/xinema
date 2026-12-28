@@ -12,7 +12,7 @@ import { createAssetCache } from '../src/asset-cache.ts'
 import { loadAssetsProgressively } from '../src/progressive.ts'
 import { activeFfmpegProcesses, loadVideoWithFfmpeg } from '../src/video-node.ts'
 import { scan, shoot } from './helpers/pixels.ts'
-import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo, makeFastVideo } from './helpers/video.ts'
+import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo, makeFastVideo, makeNumberedWebm } from './helpers/video.ts'
 
 const ff = hasFfmpeg()
 const opt = { skip: ff ? false : 'ffmpeg が見つからない', timeout: 60_000 }
@@ -158,6 +158,28 @@ test('音声トラック付きの動画を途中から読むとき、先頭の�
     await assets.dispose()
   }
 })
+
+for (const fps of [30, 24, 60, 30000 / 1001]) {
+  test(`毎秒${fps}コマの WebM を先頭・途中から毎秒30コマで読むとき、ミリ秒への丸めで遅れない`, opt, async () => {
+    const file = join(dir, `numbered-${fps}.webm`)
+    await makeNumberedWebm(file, fps)
+    const c = composition({ width: 64, height: 48, fps: 30, duration: 120, render: () => video(file) })
+    const assets = await loadAssets(c, {}, nodePlatform)
+    try {
+      for (const start of [0, 35]) {
+        for (let f = start; f < 120; f++) {
+          await prepareFrame(c, {}, f, assets)
+          const shot = shoot(c, {}, f, assets)
+          let number = 0
+          for (let bit = 0; bit < 8; bit++) if (shot.px(bit * 8 + 4, 24)[0] > 128) number |= 1 << bit
+          assert.equal(number, Math.floor(f * fps / 30), `開始 ${start} コマ ${f}`)
+        }
+      }
+    } finally {
+      await assets.dispose()
+    }
+  })
+}
 
 for (const start of [0, 6, 15]) {
   test(`可変間隔の動画を ${start / 10} 秒から開いても、次の絵の表示時刻まで前の絵が残る`, opt, async () => {

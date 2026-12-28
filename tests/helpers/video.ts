@@ -40,6 +40,15 @@ export async function makeFastVideo(path: string): Promise<void> {
   ])
 }
 
+/** コマ番号を8本の白黒の帯に入れる。WebM の表示時刻はミリ秒に丸められる。 */
+export async function makeNumberedWebm(path: string, fps: number): Promise<void> {
+  await run('ffmpeg', [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', `color=black:s=64x48:r=${fps}:d=4`,
+    '-vf', "geq=lum='if(bitand(N,pow(2,floor(X/8))),235,16)':cb=128:cr=128",
+    '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', path,
+  ])
+}
+
 export const isRed = (r: number, g: number, b: number) => r > 150 && g < 110 && b < 110
 export const isGreen = (r: number, g: number, b: number) => g > 140 && r < 110 && b < 110
 export const isBlue = (r: number, g: number, b: number) => b > 150 && r < 110 && g < 110
