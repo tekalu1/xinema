@@ -40,6 +40,8 @@ export type PlayerOptions<P = any> = {
   loop?: boolean
   /** 再生の速さ（1 が等倍、正の数）。既定 1。1 以外のときは音は鳴らさない（消音）。 */
   playbackRate?: number
+  /** 再生中の描画倍率（0 より大きく 1 以下）。停止時は原寸。 */
+  playbackScale?: number
   /** 素材の読み込み方。既定は `browserPlatform`。 */
   platform?: Platform
   /**
@@ -102,6 +104,8 @@ export function createPlayer<P>(
   options: PlayerOptions<P> = {},
 ): Player<P> {
   // 同じ素材を `setProps` のたびに読み直さないよう、画像・動画・フォントは入れ物で使い回す（使われなくなった画像・動画は捨てる）
+  const playbackScale = options.playbackScale ?? 1
+  if (!(playbackScale > 0 && playbackScale <= 1)) throw new Error('playbackScale must be in (0, 1]')
   const cache = createAssetCache(options.platform ?? browserPlatform)
   const ctx = canvas.getContext('2d') as unknown as Canvas2D | null
   if (!ctx) throw new Error('createPlayer: canvas の 2d コンテキストが取れない')
@@ -159,8 +163,14 @@ export function createPlayer<P>(
   }
   applySize(comp.width, comp.height)
 
+  const drawOptions = () => clockOn && playbackScale < 1 ? { scale: playbackScale } : undefined
   const drawNow = (targetFrame: number, targetProps: P, targetAssets: ProgressiveAssets) => {
-    drawFrame(ctx, comp, targetProps, targetFrame, targetAssets)
+    const options = drawOptions()
+    if (playbackScale < 1) {
+      const scale = options?.scale ?? 1
+      applySize(Math.max(1, Math.round(comp.width * scale)), Math.max(1, Math.round(comp.height * scale)))
+    }
+    drawFrame(ctx, comp, targetProps, targetFrame, targetAssets, options)
     emit('frame', targetFrame)
     if (!firstDrawn) {
       firstDrawn = true
@@ -183,7 +193,7 @@ export function createPlayer<P>(
     const targetProps = curProps
     const targetAssets = assets
     preparing = true
-    void prepareFrame(comp, targetProps, targetFrame, targetAssets).then(
+    void prepareFrame(comp, targetProps, targetFrame, targetAssets, drawOptions()).then(
       () => {
         if (token === drawToken) preparing = false
         if (destroyed || token !== drawToken || assets !== targetAssets) return
@@ -329,10 +339,11 @@ export function createPlayer<P>(
         const changed = end !== frame
         frame = end
         session?.loader.focus(frame)
-        if (changed) draw(true)
+        if (changed && playbackScale === 1) draw(true)
         stopClock()
         audio?.stop()
         wantPlay = false
+        if (playbackScale < 1) draw(true)
         emit('ended', frame)
         return
       }
@@ -402,6 +413,7 @@ export function createPlayer<P>(
       if (clockOn) {
         stopClock()
         audio?.stop()
+        if (playbackScale < 1) draw(true)
         emit('pause', frame)
       }
     },
@@ -433,7 +445,7 @@ export function createPlayer<P>(
         await s.dispose()
         return
       }
-      if (s.loader.needsPrepare) await prepareFrame(comp, next, nextFrame, s.loader).catch(() => {})
+      if (s.loader.needsPrepare) await prepareFrame(comp, next, nextFrame, s.loader, drawOptions()).catch(() => {})
       if (destroyed || token !== propsToken) {
         await s.dispose()
         return
@@ -454,7 +466,7 @@ export function createPlayer<P>(
       duration = nextDuration
       fps = comp.fps
       frame = nextFrame
-      applySize(comp.width, comp.height)
+      if (playbackScale === 1) applySize(comp.width, comp.height)
       watch(s)
       prev?.stopWatching()
       prevAudio?.stop()

@@ -14,6 +14,8 @@ export type PreviewProps<P> = {
   loop?: boolean
   /** 再生の速さ（1 が等倍、正の数）。既定 1。1 以外のときは音は鳴らさない（消音）。 */
   playbackRate?: number
+  /** 再生中だけ描画倍率を下げる。表示寸法は CSS で指定する。 */
+  playbackScale?: number
   /** 素材を読み終えたら再生を始める。 */
   autoPlay?: boolean
   platform?: Platform
@@ -120,6 +122,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       ...(p.platform && { platform: p.platform }),
       ...(p.audio !== undefined && { audio: p.audio }),
       ...(p.preload && { preload: p.preload }),
+      ...(p.playbackScale !== undefined && { playbackScale: p.playbackScale }),
     })
     playerRef.current = player
     for (const s of subs.current) s.off = player.on(s.event, s.fn)
@@ -132,7 +135,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       readyRef.current = defer()
       for (const s of subs.current) delete s.off
     }
-  }, [p.comp, p.platform, p.audio])
+  }, [p.comp, p.platform, p.audio, p.playbackScale])
 
   const first = useRef(true)
   useLayoutEffect(() => {
