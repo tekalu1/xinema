@@ -49,6 +49,23 @@ import { wait, post, small, newCanvas, pixel, until, composition, rect, image, v
 import { makeScene, sampleProps } from '/tests/helpers/scene.ts'
 const result = {}
 try {
+  {
+    const comp = small(60), canvas = newCanvas(comp)
+    const pl = createPlayer(canvas, comp, { color: '#ff0000' }, { playbackScale: 0.5 })
+    await pl.ready
+    const size = () => [canvas.width, canvas.height]
+    result.scales = [size()]
+    pl.play()
+    result.scales.push(size())
+    if (pixel(canvas, 8, 9)[0] !== 255 || pixel(canvas, 24, 9)[0] !== 0) throw Error('scaled content')
+    pl.pause()
+    result.scales.push(size())
+    pl.seek(58)
+    pl.play()
+    if (!await until(() => !pl.playing, 3000)) throw Error('did not end')
+    result.scales.push(size())
+    pl.destroy()
+  }
   // seek(n) の絵
   {
     const comp = makeScene('/font.ttf'); const props = sampleProps('/bg.png'); const canvas = newCanvas(comp)
@@ -262,6 +279,7 @@ await post(result)
 type Frames = Record<string, { frame: number; png: string }>
 type PlayerResult = {
   error?: string
+  scales: number[][]
   seek: { failures: number; frames: Frames }
   resume: { log: number[]; f1: number; n1: number; held: number; heldCount: number; ev: string[]; final: number }
   loop: { log: number[]; ended: number; playing: boolean }
@@ -321,6 +339,12 @@ after(async () => {
 })
 
 const timeout = 150_000
+
+test('再生中だけ小さい画布を使い、一時停止と再生終了で原寸に戻す', { skip, timeout }, async () => {
+  const got = await getResult()
+  assert.equal(got.error, undefined, got.error)
+  assert.deepEqual(got.scales, [[64, 36], [32, 18], [64, 36], [64, 36]])
+})
 
 test('seek(n) の絵が、Node（Skia）で同じコマを描いたものと近い（SSIM）', { skip, timeout }, async (t) => {
   const got = await getResult()

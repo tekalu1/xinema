@@ -97,6 +97,8 @@ Measured with `npm run bench:3d` in a Docker container limited to 4 CPUs and 3 G
 - The same tests pass on the Windows host GPU; Windows and macOS rendering is otherwise not benchmarked.
 ## Progressive preview loading
 
+- `createPlayer` and React `Preview` accept `playbackScale` (greater than 0, at most 1, default 1). Set the display size with CSS. Only playback uses the smaller canvas and scaled drawing. Pause and end redraw at full size. Export is unaffected.
+
 The browser player (`src/player.ts`) does not wait for the whole composition before the first frame.
 
 - `loadAssetsProgressively` (`src/progressive.ts`) scans the scene once with `collectAssetSources`, which returns each image and video source with the frame intervals where it is visible. Fonts are queued first, then images and videos nearest to the focused frame, through a worker pool whose size is `preload.concurrency` (default 3). 3D models keep the existing windowed loading in `createModelStore` and are not part of the pool or of the progress count.
