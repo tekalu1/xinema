@@ -144,6 +144,21 @@ test('途中から開くときも同じコマを再び読むときも色の境�
   }
 })
 
+test('音声トラック付きの動画を途中から読むとき、先頭の絵を重ねない', opt, async () => {
+  const file = join(dir, 'with-audio.mp4')
+  await makeColorVideo(file, true)
+  const c = comp(30, () => video(file))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    for (const [f, matches] of [[19, isGreen], [20, isBlue], [9, isRed], [10, isGreen]] as const) {
+      const { r, g, b } = await centerPixel(c, assets, f)
+      assert.ok(matches(r, g, b), `コマ ${f}: (${r},${g},${b})`)
+    }
+  } finally {
+    await assets.dispose()
+  }
+})
+
 test('前へ戻る seek でも正しいコマになる', opt, async () => {
   const c = comp(30, () => video(clip))
   const assets = await loadAssets(c, {}, nodePlatform)
