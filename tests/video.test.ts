@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { composition, seq, video } from '../src/index.ts'
 import type { Composition, LoadedAssets, Platform, VideoSource } from '../src/index.ts'
 import { loadAssets, nodePlatform, prepareFrame } from '../src/node.ts'
+import { createAssetCache } from '../src/asset-cache.ts'
+import { loadAssetsProgressively } from '../src/progressive.ts'
 import { activeFfmpegProcesses, loadVideoWithFfmpeg } from '../src/video-node.ts'
 import { scan, shoot } from './helpers/pixels.ts'
 import { hasFfmpeg, isBlue, isGreen, isRed, makeColorVideo, makeFastVideo } from './helpers/video.ts'
@@ -155,6 +157,59 @@ test('前へ戻る seek でも正しいコマになる', opt, async () => {
   } finally {
     await assets.dispose()
   }
+})
+
+test('同じ動画の異なる時刻を左右に描いても、両方に最後の絵が出ない', opt, async () => {
+  const c = composition({ width: 128, height: 48, fps: 10, duration: 10,
+    render: () => [video(clip, { width: 64 }), video(clip, { x: 64, width: 64, trim: [1] })] })
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    for (const f of [0, 1, 2]) {
+      await prepareFrame(c, {}, f, assets)
+      const shot = shoot(c, {}, f, assets)
+      const [r, g, b] = shot.px(32, 24)
+      const [r2, g2, b2] = shot.px(96, 24)
+      assert.ok(isRed(r, g, b))
+      assert.ok(isGreen(r2, g2, b2))
+    }
+  } finally {
+    await assets.dispose()
+  }
+})
+
+test('段階読み込みでは時刻が分かれたときだけ動画を追加し、再利用して解放する', opt, async () => {
+  const c = composition({ width: 128, height: 48, fps: 10, duration: 10,
+    render: () => [
+      video(clip, { width: 64 }),
+      seq(1, video(clip, { x: 64, width: 64 })),
+      seq(9, video(clip, { x: 64, width: 64, trim: [1] }), { from: 1 }),
+    ] })
+  let opened = 0
+  const scope = createAssetCache({ ...nodePlatform, loadVideo: async src => {
+    opened++
+    return nodePlatform.loadVideo!(src)
+  } }).scope()
+  const assets = loadAssetsProgressively(c, {}, scope.platform)
+  try {
+    await assets.done
+    for (const f of [0, 1, 2]) {
+      await prepareFrame(c, {}, f, assets)
+      assert.equal(opened, f ? 2 : 1)
+      const shot = shoot(c, {}, f, assets)
+      const [r, g, b] = shot.px(32, 24)
+      const [r2, g2, b2] = shot.px(96, 24)
+      assert.ok(isRed(r, g, b))
+      assert.ok((f ? isGreen : isRed)(r2, g2, b2))
+    }
+  } finally {
+    await assets.dispose()
+    await scope.release()
+  }
+  const deadline = Date.now() + 5000
+  while (activeFfmpegProcesses() > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.equal(activeFfmpegProcesses(), 0)
 })
 
 test('dispose で ffmpeg が残らない', opt, async () => {

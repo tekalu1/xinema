@@ -56,7 +56,7 @@ export interface Platform {
   /** 読み込みをやめる合図。受け取れる Platform だけが受け取り、省いてもよい。 */
   loadImage(src: string, signal?: AbortSignal): Promise<ImageSource>
   loadFont(font: FontSpec, signal?: AbortSignal): Promise<void>
-  loadVideo?(src: string, signal?: AbortSignal): Promise<VideoSource>
+  loadVideo?(src: string, signal?: AbortSignal, independent?: boolean): Promise<VideoSource>
   loadModel?(src: string, signal?: AbortSignal): Promise<ModelSource>
   /** Platform が持つ資源（3D の描画器など）を閉じる。Platform を作った側が、使い終えたら呼ぶ。 */
   close?(): Promise<void>
@@ -67,6 +67,8 @@ export interface AssetStore {
   image(src: string): ImageSource | undefined
   /** 読み込めた動画。失敗したものは undefined（描くときに代わりの表示になる）。 */
   video(src: string): VideoSource | undefined
+  /** 同じ動画の別の時刻を同時に描くときだけ、独立した読み手を用意する。 */
+  videoCopies?: ReturnType<typeof createVideoCopies>
   /** 今読み込まれている 3D モデル。 */
   model?(src: string): ModelSource | undefined
   /** prepareFrame がそのコマの 3D を読むための内部の口。 */
@@ -409,6 +411,38 @@ async function collectAssetSourcesAtFrames<P>(
   }
 }
 
+export function createVideoCopies(platform: Platform, signal?: AbortSignal) {
+  const entries = new Map<string, { pending: Promise<VideoSource>; source?: VideoSource }>()
+  const key = (src: string, slot: number) => slot + ':' + src
+  let disposed = false
+  return {
+    get: (src: string, slot: number) => entries.get(key(src, slot))?.source,
+    async prepare(src: string, slot: number) {
+      if (disposed || !platform.loadVideo) return
+      const id = key(src, slot)
+      const existing = entries.get(id)
+      if (existing) return existing.pending
+      const pending = platform.loadVideo(src, signal, true)
+      entries.set(id, { pending })
+      try {
+        const source = await pending
+        if (disposed) return
+        entries.set(id, { pending, source })
+        return source
+      } catch (error) {
+        entries.delete(id)
+        throw error
+      }
+    },
+    async dispose() {
+      disposed = true
+      const pending = [...entries.values()]
+      entries.clear()
+      await Promise.all(pending.map(({ pending }) => pending.then(v => v.dispose(), () => undefined)))
+    },
+  }
+}
+
 async function loadCollectedAssets<P>(
   comp: Composition<P>,
   props: P,
@@ -451,7 +485,9 @@ async function loadCollectedAssets<P>(
   }
 
   const modelStore = createModelStore(models, platform, failures, fps)
+  const videoCopies = createVideoCopies(platform)
   return {
+    videoCopies,
     image: (src) => imageMap.get(src),
     video: (src) => videoMap.get(src),
     ...modelStore,
@@ -460,7 +496,7 @@ async function loadCollectedAssets<P>(
     hasModel: models.size > 0,
     needsPrepare: videos.size > 0 || models.size > 0,
     dispose: async () => {
-      await Promise.all([...[...videoMap.values()].map((v) => v.dispose()), modelStore.dispose()])
+      await Promise.all([...[...videoMap.values()].map((v) => v.dispose()), videoCopies.dispose(), modelStore.dispose()])
     },
   }
 }

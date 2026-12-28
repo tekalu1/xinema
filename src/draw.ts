@@ -140,6 +140,7 @@ type Env = {
   fps: number
   frame: number
   modelSlot: number
+  videoTimes?: Map<string, number[]>
   assets: AssetStore
   /** 出力画布に対する倍率。1 が本来の大きさ。 */
   scale: number
@@ -1010,6 +1011,18 @@ function drawModelNode(ctx: Canvas2D, n: ModelNode, env: Env) {
   ctx.restore()
 }
 
+// 準備と描画は同じ順で木をたどる。コマごとに出てくる時刻の数だけ読み手を使う。
+function videoSlot(env: Env, src: string, time: number): number {
+  const times = env.videoTimes ??= new Map<string, number[]>()
+  const used = times.get(src)
+  if (!used) {
+    times.set(src, [time])
+    return 0
+  }
+  const index = used.indexOf(time)
+  return index < 0 ? used.push(time) - 1 : index
+}
+
 function drawVideoNode(ctx: Canvas2D, n: VideoNode, env: Env) {
   const box = boxOf(n, env)
   ctx.save()
@@ -1018,7 +1031,9 @@ function drawVideoNode(ctx: Canvas2D, n: VideoNode, env: Env) {
   ctx.beginPath()
   ctx.rect(box.x, box.y, box.w, box.h)
   ctx.clip()
-  const src = env.assets.video(n.src)
+  const main = env.assets.video(n.src)
+  const slot = main && env.assets.videoCopies ? videoSlot(env, n.src, videoTimeAt(n, n.at ?? 0, env.fps, main.duration)) : 0
+  const src = slot ? env.assets.videoCopies?.get(n.src, slot) : main
   const frame = src?.image
   if (src && frame) {
     const r = fitRect(n.fit ?? 'cover', src.width, src.height, box, n.focus)
@@ -1377,7 +1392,10 @@ function collectPrepareJobs(node: DrawNode, env: Env, jobs: Promise<void>[]): vo
     if (!src) return
     const box = boxOf(node, env)
     const t = videoTimeAt(node, node.at ?? 0, env.fps, src.duration)
-    jobs.push(src.seek(t, { width: Math.max(1, Math.ceil(box.w * env.scale)), height: Math.max(1, Math.ceil(box.h * env.scale)) }))
+    const target = { width: Math.max(1, Math.ceil(box.w * env.scale)), height: Math.max(1, Math.ceil(box.h * env.scale)) }
+    const copies = env.assets.videoCopies
+    const slot = copies ? videoSlot(env, node.src, t) : 0
+    jobs.push(slot && copies ? copies.prepare(node.src, slot).then(v => v?.seek(t, target)) : src.seek(t, target))
     return
   }
   if (node.type !== 'model') return

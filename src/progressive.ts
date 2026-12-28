@@ -3,7 +3,7 @@
 import type { Composition, FontSpec } from './composition.ts'
 import { compositionFonts, compositionMeta } from './composition.ts'
 import type { AssetFailure, AssetStore, ModelStore, Platform } from './assets.ts'
-import { collectAssetSources, createModelStore } from './assets.ts'
+import { collectAssetSources, createModelStore, createVideoCopies } from './assets.ts'
 import type { AssetSourceUsage } from './assets.ts'
 
 /** 読み込みの進み具合（全体の何件中何件）。3D モデルは必要になったコマで読むので数えない。 */
@@ -72,6 +72,7 @@ export function loadAssetsProgressively<P>(
 ): ProgressiveAssets {
   const controller = new AbortController()
   const signal = controller.signal
+  const videoCopies = createVideoCopies(platform, signal)
   const outer = options.signal
   const forward = () => controller.abort()
   if (outer) {
@@ -234,6 +235,7 @@ export function loadAssetsProgressively<P>(
       ensureDiscovered('image', src)
       return undefined
     },
+    videoCopies,
     video: (src) => {
       const hit = videoMap.get(src)
       if (hit !== undefined) return hit
@@ -285,7 +287,7 @@ export function loadAssetsProgressively<P>(
       finish()
       const videos = [...videoMap.values()]
       videoMap.clear()
-      await Promise.all([...videos.map((v) => v.dispose()), modelStore?.dispose()])
+      await Promise.all([...videos.map((v) => v.dispose()), videoCopies.dispose(), modelStore?.dispose()])
     },
   }
 }

@@ -154,8 +154,9 @@ export function createAssetCache(inner: Platform): AssetCache {
           : {}),
         ...(inner.loadVideo
           ? {
-              loadVideo: (src: string, signal?: AbortSignal) => {
+              loadVideo: (src: string, signal?: AbortSignal, independent?: boolean) => {
                 if (released) return Promise.reject(new Error('素材の読み込み期間はもう終わっている'))
+                if (independent) return inner.loadVideo!(src, signal, true)
                 return hold(videos, src, (s) => inner.loadVideo!(src, s), signal, (v) => v.dispose()).then(sharedVideo)
               },
             }
