@@ -115,7 +115,8 @@ class FfmpegVideoSource implements VideoSource {
       '-ss', from.toFixed(6),
       '-i', this.src,
       '-an', '-sn',
-      '-vf', `scale=${w}:${h}`,
+      // 途中から読んだ絵を時刻 0 にそろえ、半コマの空白を埋めるための複製を防ぐ。
+      '-vf', `${first > 0 ? 'setpts=PTS-STARTPTS,' : ''}scale=${w}:${h}`,
       '-f', 'rawvideo',
       '-pix_fmt', 'rgba',
       'pipe:1',
