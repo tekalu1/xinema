@@ -159,6 +159,24 @@ test('音声トラック付きの動画を途中から読むとき、先頭の�
   }
 })
 
+for (const start of [0, 6, 15]) {
+  test(`可変間隔の動画を ${start / 10} 秒から開いても、次の絵の表示時刻まで前の絵が残る`, opt, async () => {
+    const file = join(dir, `hold-${start}.mp4`)
+    await makeColorVideo(file, true, true)
+    const c = comp(30, () => video(file))
+    const assets = await loadAssets(c, {}, nodePlatform)
+    try {
+      for (let f = start; f < 30; f++) {
+        const { r, g, b } = await centerPixel(c, assets, f)
+        const matches = f < 10 ? isRed : f < 20 ? isGreen : isBlue
+        assert.ok(matches(r, g, b), `コマ ${f}: (${r},${g},${b})`)
+      }
+    } finally {
+      await assets.dispose()
+    }
+  })
+}
+
 test('前へ戻る seek でも正しいコマになる', opt, async () => {
   const c = comp(30, () => video(clip))
   const assets = await loadAssets(c, {}, nodePlatform)
