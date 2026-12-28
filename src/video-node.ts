@@ -11,7 +11,21 @@ export function activeFfmpegProcesses(): number {
   return activeFfmpeg
 }
 
-type Probe = { width: number; height: number; duration?: number }
+type Probe = { width: number; height: number; duration?: number; timestamp: (pts: number) => number }
+
+/** 時刻の目盛りが粗いときだけ、丸める前のコマの境界を復元する。単位はマイクロ秒。 */
+function timestampReader(timeBase?: string, rate?: string): Probe['timestamp'] {
+  const [num, den] = (timeBase ?? '').split('/').map(Number)
+  const [fps, divisor] = (rate ?? '').split('/').map(Number)
+  if (!num || !den || !fps || !divisor) return pts => pts
+  const halfTick = 500_000 * num / den
+  const step = 1_000_000 * divisor / fps
+  return pts => {
+    // 一律に半目盛り早めると、毎秒 29.97 コマを 30 コマで読むときに次の絵が早く出る。
+    const boundary = Math.round(Math.round(pts / step) * step)
+    return Math.abs(boundary - pts) <= halfTick ? boundary : pts
+  }
+}
 
 /** ffmpeg の出力を Node の中に溜める上限。描く先の 2 コマ分か 16 MiB の大きい方。 */
 function bufferLimitBytes(width: number, height: number): number {
@@ -21,13 +35,17 @@ function bufferLimitBytes(width: number, height: number): number {
 /** ffprobe で大きさ・長さを調べる。 */
 async function probe(src: string): Promise<Probe> {
   const s = (
-    await ffprobeJson<{ streams?: { width?: number; height?: number; duration?: string }[] }>(src, [
-      '-select_streams', 'v:0', '-show_entries', 'stream=width,height,duration',
+    await ffprobeJson<{ streams?: {
+      width?: number; height?: number; duration?: string
+      time_base?: string; avg_frame_rate?: string; r_frame_rate?: string
+    }[] }>(src, [
+      '-select_streams', 'v:0', '-show_entries', 'stream=width,height,duration,time_base,avg_frame_rate,r_frame_rate',
     ])
   ).streams?.[0]
   if (!s?.width || !s.height) throw new Error(`動画の流れが見つからない: ${src}`)
   const d = Number(s.duration)
-  return { width: s.width, height: s.height, duration: Number.isFinite(d) ? d : undefined }
+  const timestamp = timestampReader(s.time_base, s.avg_frame_rate === s.r_frame_rate ? s.r_frame_rate : undefined)
+  return { width: s.width, height: s.height, duration: Number.isFinite(d) ? d : undefined, timestamp }
 }
 
 class FfmpegVideoSource implements VideoSource {
@@ -35,6 +53,7 @@ class FfmpegVideoSource implements VideoSource {
   readonly height: number
   readonly duration?: number
   private readonly src: string
+  private readonly timestamp: Probe['timestamp']
   private child?: ChildProcess
   private readonly children = new Set<ChildProcess>()
   private outW = 0
@@ -55,6 +74,7 @@ class FfmpegVideoSource implements VideoSource {
 
   private constructor(src: string, p: Probe) {
     this.src = src
+    this.timestamp = p.timestamp
     this.width = p.width
     this.height = p.height
     this.duration = p.duration
@@ -156,7 +176,8 @@ class FfmpegVideoSource implements VideoSource {
       for (const line of lines) {
         if (line.startsWith('frame:')) {
           const match = /\bpts:\s*(-?\d+)/.exec(line)
-          if (match) this.timestamps.push(Number(match[1]))
+          // 時刻を受け取るときに一度だけ補正し、途中開始・前進・巻き戻しで同じ値を使う。
+          if (match) this.timestamps.push(this.timestamp(Number(match[1])))
           else this.streamError = new Error('動画の表示時刻を読み取れない')
         } else if (!line.startsWith('timing=')) {
           errors = (errors + line + '\n').slice(-4000)
