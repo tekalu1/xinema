@@ -209,19 +209,48 @@ function createOffscreen(ctx: Canvas2D, width: number, height: number, willReadF
   return (willReadFrequently ? canvas.getContext('2d', { willReadFrequently: true }) : canvas.getContext('2d'))!
 }
 
+// Cropped layers change size from node to node, and creating a canvas is slow in the browser. A
+// replaced canvas waits here for the next request of its size, whatever its destination. The limits
+// are for all destinations together, so nesting does not multiply them.
+const MAX_SPARE_LAYERS = 32
+const MAX_SPARE_PIXELS = 2 ** 22
+const spareLayers: CanvasRenderingContext2D[] = []
+let sparePixels = 0
+
+// Only a canvas of the kind `createOffscreen` would make for this destination is taken.
+function takeSpare(ctx: Canvas2D, width: number, height: number) {
+  const source = (ctx as unknown as CanvasRenderingContext2D).canvas
+  const i = spareLayers.findIndex(({ canvas }) => canvas.width === width && canvas.height === height &&
+    canvas.ownerDocument === source.ownerDocument && (!!source.ownerDocument || canvas.constructor === source.constructor))
+  if (i < 0) return
+  sparePixels -= width * height
+  return spareLayers.splice(i, 1)[0]
+}
+
+function keepSpare(layer: CanvasRenderingContext2D) {
+  layers.delete(layer as unknown as Canvas2D) // Its own nested layers would not count against the limits.
+  spareLayers.push(layer)
+  sparePixels += layer.canvas.width * layer.canvas.height
+  while (spareLayers.length > MAX_SPARE_LAYERS || sparePixels > MAX_SPARE_PIXELS) {
+    const { canvas } = spareLayers.shift()!
+    sparePixels -= canvas.width * canvas.height
+  }
+}
+
 function layerFor(ctx: Canvas2D, width: number, height: number, slot = 0) {
   const slots = layers.get(ctx) ?? []
   layers.set(ctx, slots)
   let layer = slots[slot]
   if (!layer || layer.canvas.width !== width || layer.canvas.height !== height) {
-    layer = createOffscreen(ctx, width, height)
-    slots[slot] = layer
-  } else {
-    layer.globalCompositeOperation = 'source-over'
-    layer.globalAlpha = 1
-    layer.filter = 'none'
-    layer.clearRect(0, 0, width, height)
+    const spare = takeSpare(ctx, width, height)
+    if (layer) keepSpare(layer)
+    if (!spare) return (slots[slot] = createOffscreen(ctx, width, height))
+    slots[slot] = layer = spare
   }
+  layer.globalCompositeOperation = 'source-over'
+  layer.globalAlpha = 1
+  layer.filter = 'none'
+  layer.clearRect(0, 0, width, height)
   return layer
 }
 
