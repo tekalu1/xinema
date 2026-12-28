@@ -11,26 +11,23 @@ export function activeFfmpegProcesses(): number {
   return activeFfmpeg
 }
 
-type Probe = { width: number; height: number; fps: number; duration?: number }
+type Probe = { width: number; height: number; duration?: number }
 
 /** ffmpeg の出力を Node の中に溜める上限。描く先の 2 コマ分か 16 MiB の大きい方。 */
 function bufferLimitBytes(width: number, height: number): number {
   return Math.max(16 * 1024 * 1024, width * height * 4 * 2)
 }
 
-/** ffprobe で大きさ・コマの速さ・長さを調べる。 */
+/** ffprobe で大きさ・長さを調べる。 */
 async function probe(src: string): Promise<Probe> {
   const s = (
-    await ffprobeJson<{ streams?: { width?: number; height?: number; avg_frame_rate?: string; duration?: string }[] }>(src, [
-      '-select_streams', 'v:0', '-show_entries', 'stream=width,height,avg_frame_rate,duration',
+    await ffprobeJson<{ streams?: { width?: number; height?: number; duration?: string }[] }>(src, [
+      '-select_streams', 'v:0', '-show_entries', 'stream=width,height,duration',
     ])
   ).streams?.[0]
   if (!s?.width || !s.height) throw new Error(`動画の流れが見つからない: ${src}`)
-  const [num, den] = (s.avg_frame_rate ?? '0/1').split('/').map(Number)
-  const fps = num && den ? num / den : 0
-  if (!(fps > 0)) throw new Error(`動画のコマの速さが分からない: ${src}`)
   const d = Number(s.duration)
-  return { width: s.width, height: s.height, fps, duration: Number.isFinite(d) ? d : undefined }
+  return { width: s.width, height: s.height, duration: Number.isFinite(d) ? d : undefined }
 }
 
 class FfmpegVideoSource implements VideoSource {
@@ -38,21 +35,19 @@ class FfmpegVideoSource implements VideoSource {
   readonly height: number
   readonly duration?: number
   private readonly src: string
-  private readonly fps: number
   private child?: ChildProcess
   private readonly children = new Set<ChildProcess>()
   private outW = 0
   private outH = 0
-  /** 今の流れの始めに相当する、元の動画のコマ番号。 */
-  private baseFrame = 0
-  /** 今の流れで取り出したコマの数。 */
-  private emitted = 0
+  /** 次に読む絵の表示時刻（マイクロ秒）。画素と同じ順番で届く。 */
+  private timestamps: number[] = []
+  private current?: number
   private chunks: Buffer[] = []
   private pendingBytes = 0
   private ended = false
   private canvas?: Canvas
   private ctx?: SKRSContext2D
-  private waiters: { need: number; ok: () => void; fail: (e: unknown) => void }[] = []
+  private wake?: () => void
   private streamError: unknown
   private disposed = false
   /** 同じ動画への `seek` を順番にする（同じ時刻に 2 本走らせない）。 */
@@ -62,7 +57,6 @@ class FfmpegVideoSource implements VideoSource {
     this.src = src
     this.width = p.width
     this.height = p.height
-    this.fps = p.fps
     this.duration = p.duration
   }
 
@@ -72,7 +66,7 @@ class FfmpegVideoSource implements VideoSource {
 
   /** 直前に `seek` でそろえた絵（Skia の canvas）。 */
   get image(): unknown {
-    return this.emitted > 0 ? this.canvas : undefined
+    return this.current !== undefined ? this.canvas : undefined
   }
 
   seek(seconds: number, target?: { width: number; height: number }): Promise<void> {
@@ -85,25 +79,42 @@ class FfmpegVideoSource implements VideoSource {
     if (this.disposed) return
     const w = Math.max(1, Math.round(target?.width ?? this.width))
     const h = Math.max(1, Math.round(target?.height ?? this.height))
-    let want = Math.max(0, Math.floor(seconds * this.fps + 1e-4))
-    if (this.duration !== undefined) want = Math.min(want, Math.ceil(this.duration * this.fps) - 1)
-    const idx = want - this.baseFrame
-    if (this.emitted > 0 && idx === this.emitted - 1 && w === this.outW && h === this.outH) return
-    if (!this.child || (this.ended && idx >= this.emitted) || w !== this.outW || h !== this.outH || idx < this.emitted) {
-      this.startStream(want, w, h)
+    const last = this.duration === undefined ? Infinity : Math.ceil(this.duration * 1e6) - 1
+    const want = Math.max(0, Math.min(Math.round(seconds * 1e6), last))
+    // 最初は直前の短い区間だけを画素に変換し、長い静止区間のときだけ遡る。
+    let from = Math.max(0, want - 100_000)
+    if (!this.child || w !== this.outW || h !== this.outH || (this.current !== undefined && want < this.current)) {
+      this.startStream(from, w, h)
     }
-    // ほしいコマ（baseFrame + idx）まで順に読み進める
-    while (this.emitted <= want - this.baseFrame) {
-      if (!(await this.readFrame())) break
+    // 次の絵がまだ先なら、間隔が長くても現在の絵を保つ。
+    while (!this.disposed) {
+      if (this.streamError) throw this.streamError
+      const next = this.timestamps[0]
+      if (next !== undefined && this.current !== undefined && next > want) return
+      // 最初の絵が指定時刻より先か、末尾の絵を過ぎていたら、読む範囲を広げる。
+      if (this.current === undefined && from > 0 && (next === undefined ? this.ended : next > want)) {
+        from = Math.max(0, from - Math.max(1_000_000, want - from))
+        this.startStream(from, w, h)
+        continue
+      }
+      if (next !== undefined && this.pendingBytes >= w * h * 4) {
+        this.timestamps.shift()
+        this.readFrame()
+        this.current = next
+      } else if (this.ended) {
+        if (next !== undefined || this.pendingBytes) throw new Error('動画の表示時刻と画素の数が合わない')
+        return
+      } else {
+        await new Promise<void>(resolve => { this.wake = resolve })
+        this.wake = undefined
+      }
     }
   }
 
-  /** 半コマ手前を指定すると、ffmpeg が最初に返す絵は指定したコマ。 */
-  private startStream(first: number, w: number, h: number): void {
+  private startStream(from: number, w: number, h: number): void {
     this.stopChild()
-    const from = Math.max(0, (first - 0.5) / this.fps)
-    this.baseFrame = first
-    this.emitted = 0
+    this.timestamps = []
+    this.current = undefined
     this.chunks = []
     this.pendingBytes = 0
     this.ended = false
@@ -112,12 +123,16 @@ class FfmpegVideoSource implements VideoSource {
     this.outH = h
     const args = [
       '-v', 'error',
-      '-ss', from.toFixed(6),
-      '-i', this.src,
-      '-an', '-sn',
-      // 途中から読んだ絵を時刻 0 にそろえ、半コマの空白を埋めるための複製を防ぐ。
-      '-vf', `${first > 0 ? 'setpts=PTS-STARTPTS,' : ''}scale=${w}:${h}`,
-      '-f', 'rawvideo',
+      // 途中から読んだときも動画の先頭を時刻 0 として扱う。
+      '-ss', (from / 1e6).toFixed(6), '-copyts', '-start_at_zero',
+      '-i', this.src, '-map', '0:v:0',
+      // コマの複製・間引きを止め、画素と表示時刻を一対一にする。
+      // metadata の direct 出力で、通常のログの書式やバッファリングに依存せず時刻を受け取る。
+      '-vf', [
+        'settb=AVTB', 'metadata=mode=add:key=timing:value=1',
+        "metadata=mode=print:key=timing:file='pipe\\:2':direct=1", `scale=${w}:${h}`,
+      ].join(','),
+      '-fps_mode', 'passthrough', '-f', 'rawvideo',
       '-pix_fmt', 'rgba',
       'pipe:1',
     ]
@@ -131,37 +146,42 @@ class FfmpegVideoSource implements VideoSource {
       activeFfmpeg--
       this.children.delete(child)
     })
-    let errText = ''
-    child.stderr?.on('data', (c: Buffer) => {
-      errText += c.toString('utf8')
-      if (errText.length > 4000) errText = errText.slice(-4000)
+    let partial = ''
+    let errors = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      if (!alive()) return
+      const lines = (partial + chunk).split('\n')
+      partial = lines.pop()!
+      for (const line of lines) {
+        if (line.startsWith('frame:')) {
+          const match = /\bpts:\s*(-?\d+)/.exec(line)
+          if (match) this.timestamps.push(Number(match[1]))
+          else this.streamError = new Error('動画の表示時刻を読み取れない')
+        } else if (!line.startsWith('timing=')) {
+          errors = (errors + line + '\n').slice(-4000)
+        }
+      }
+      this.wake?.()
     })
-    child.stdout?.on('data', (c: Buffer) => {
+    child.stdout.on('data', (c: Buffer) => {
       if (!alive()) return
       this.chunks.push(c)
       this.pendingBytes += c.length
       this.gateOutput()
-      this.flush()
+      this.wake?.()
     })
-    child.stdout?.on('end', () => {
+    child.on('error', (err) => {
       if (!alive()) return
-      this.ended = true
-      this.flush()
+      this.streamError = err
+      this.wake?.()
     })
-    const fail = (e: unknown) => {
-      if (!alive()) return
-      if (!this.streamError) this.streamError = e instanceof Error ? e : new Error(String(e) || errText)
-      this.ended = true
-      this.flush()
-    }
-    child.on('error', fail)
+    // stdout と stderr の両方が閉じるまで、最後の時刻が届くのを待つ。
     child.on('close', (code) => {
       if (!alive()) return
-      if (code && !this.streamError && !this.ended) {
-        this.streamError = new Error(`ffmpeg が終了した（code ${code}）: ${errText.trim()}`)
-      }
+      if (code) this.streamError ??= new Error(`ffmpeg が終了した（code ${code}）: ${errors.trim()}`)
       this.ended = true
-      this.flush()
+      this.wake?.()
     })
   }
 
@@ -173,32 +193,16 @@ class FfmpegVideoSource implements VideoSource {
     else stdout.resume()
   }
 
-  private flush(): void {
-    const rest = this.waiters
-    this.waiters = []
-    for (const w of rest) {
-      if (this.streamError) w.fail(this.streamError)
-      else if (this.pendingBytes >= w.need || this.ended) w.ok()
-      else this.waiters.push(w)
-    }
-  }
-
   /** stdout から 1 コマ分（outW×outH×4 バイト）を読み、内部の canvas に載せる。 */
-  private async readFrame(): Promise<boolean> {
+  private readFrame(): void {
     const need = this.outW * this.outH * 4
-    while (this.pendingBytes < need && !this.ended) {
-      await new Promise<void>((ok, fail) => this.waiters.push({ need, ok, fail }))
-    }
-    if (this.streamError) throw this.streamError
-    if (this.pendingBytes < need) return false
     // 受け取った断片をそのまま 1 コマへ写す。`pending` へ毎回 concat すると、
     // 1 コマが数 MB の動画では受け取り全体が二乗の時間になる。
     const frame = Buffer.allocUnsafe(need)
     let rest = need
     let at = 0
     while (rest > 0) {
-      const head = this.chunks[0]
-      if (!head) return false
+      const head = this.chunks[0]!
       const take = Math.min(rest, head.length)
       head.copy(frame, at, 0, take)
       if (take === head.length) this.chunks.shift()
@@ -215,8 +219,6 @@ class FfmpegVideoSource implements VideoSource {
     const img = this.ctx!.createImageData(this.outW, this.outH)
     img.data.set(frame)
     this.ctx!.putImageData(img, 0, 0)
-    this.emitted++
-    return true
   }
 
   private stopChild(): void {
@@ -234,7 +236,7 @@ class FfmpegVideoSource implements VideoSource {
     for (const c of alive) {
       if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL')
     }
-    for (const w of this.waiters.splice(0)) w.ok()
+    this.wake?.()
     await Promise.all(
       alive.map((c) => {
         if (c.exitCode !== null || c.signalCode !== null) return Promise.resolve()

@@ -12,14 +12,16 @@ export function hasFfmpeg(): boolean {
  * 3 色の短い動画（10fps・64×48・3 秒）を作る。
  * 0.0〜1.0 秒が赤、1.0〜2.0 秒が緑、2.0〜3.0 秒が青。
  */
-export async function makeColorVideo(path: string, audio = false): Promise<void> {
+export async function makeColorVideo(path: string, audio = false, hold = false): Promise<void> {
   await run('ffmpeg', [
     '-y', '-v', 'error',
     '-f', 'lavfi', '-i', 'color=0xdd2222:s=64x48:r=10:d=1',
     '-f', 'lavfi', '-i', 'color=0x22cc44:s=64x48:r=10:d=1',
     '-f', 'lavfi', '-i', 'color=0x2233dd:s=64x48:r=10:d=1',
     ...(audio ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=3'] : []),
-    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1[v]',
+    // 緑の先頭を1秒間保持し、青の開始位置は2秒のままにする。
+    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1' + (hold ? ",select='not(between(n,11,19))'" : '') + '[v]',
+    ...(hold ? ['-fps_mode', 'vfr'] : []),
     '-map', '[v]', ...(audio ? ['-map', '3:a'] : []), '-pix_fmt', 'yuv420p',
     path,
   ])
