@@ -88,10 +88,9 @@ class FfmpegVideoSource implements VideoSource {
     let want = Math.max(0, Math.floor(seconds * this.fps + 1e-4))
     if (this.duration !== undefined) want = Math.min(want, Math.ceil(this.duration * this.fps) - 1)
     const idx = want - this.baseFrame
+    if (this.emitted > 0 && idx === this.emitted - 1 && w === this.outW && h === this.outH) return
     if (!this.child || (this.ended && idx >= this.emitted) || w !== this.outW || h !== this.outH || idx < this.emitted) {
-      // ほしいコマの少し手前から流し直す（前のコマは読み捨てる）
-      const from = Math.max(0, want / this.fps - 0.5 / this.fps)
-      this.startStream(from, w, h)
+      this.startStream(want, w, h)
     }
     // ほしいコマ（baseFrame + idx）まで順に読み進める
     while (this.emitted <= want - this.baseFrame) {
@@ -99,10 +98,11 @@ class FfmpegVideoSource implements VideoSource {
     }
   }
 
-  /** 時刻 `from`（秒）からの流れを w×h で始める。前の ffmpeg が残っていれば止める。 */
-  private startStream(from: number, w: number, h: number): void {
+  /** 半コマ手前を指定すると、ffmpeg が最初に返す絵は指定したコマ。 */
+  private startStream(first: number, w: number, h: number): void {
     this.stopChild()
-    this.baseFrame = Math.floor(from * this.fps + 1e-4)
+    const from = Math.max(0, (first - 0.5) / this.fps)
+    this.baseFrame = first
     this.emitted = 0
     this.chunks = []
     this.pendingBytes = 0
