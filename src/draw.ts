@@ -194,7 +194,8 @@ function boxOf(n: { x?: number | undefined; y?: number | undefined; width?: numb
 
 // Reuse transparent layers per destination, including nested groups.
 // Slot 0: content / effect opacity buffer, 1: mask stencil, 2: effect src copy, 3: chroma channel / grain mask, 4: 1/4 bloom,
-// 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4, 7: the picture of a group `view`.
+// 5: downscaled effect blur, 6: its 1/2 step on the way to 1/4, 7: the picture of a group `view`,
+// 8: a picture with its edges continued outward.
 const layers = new WeakMap<Canvas2D, (CanvasRenderingContext2D | undefined)[]>()
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
 
@@ -253,6 +254,43 @@ function layerFor(ctx: Canvas2D, width: number, height: number, slot = 0) {
   layer.filter = 'none'
   layer.clearRect(0, 0, width, height)
   return layer
+}
+
+type Sides = { left: number; top: number; right: number; bottom: number }
+
+/**
+ * A layer ends at the frame, but the picture does not: a filter that reads past the edge would mix in
+ * transparency, and whatever is behind shows as a line along the frame. Continue the edge pixels outward.
+ */
+function extendEdges(ctx: Canvas2D, picture: HTMLCanvasElement, { left, top, right, bottom }: Sides) {
+  const { width: w, height: h } = picture
+  const width = w + left + right, height = h + top + bottom
+  // As with layerPadding, avoid unbounded allocations for extreme transforms or radii.
+  if (!(width <= 8192 && height <= 8192 && width * height <= 2 ** 24)) return
+  const out = layerFor(ctx, width, height, 8)
+  const parts = (size: number, before: number, after: number) =>
+    [[0, 1, 0, before], [0, size, before, size], [size - 1, 1, before + size, after]] as const
+  out.imageSmoothingEnabled = false
+  for (const [sy, sh, y, dh] of parts(h, top, bottom)) {
+    for (const [sx, sw, x, dw] of parts(w, left, right)) {
+      if (dw > 0 && dh > 0) out.drawImage(picture, sx, sy, sw, sh, x, y, dw, dh)
+    }
+  }
+  out.imageSmoothingEnabled = true
+  return out.canvas
+}
+
+/** Reuse the downsampled layer for the result once its pixels are in the padded copy. */
+function blurLayer(ctx: Canvas2D, layer: CanvasRenderingContext2D, radius: number) {
+  if (!(radius > 0)) return
+  const { width, height } = layer.canvas
+  const pad = Math.ceil(3 * radius) + 1
+  const wide = extendEdges(ctx, layer.canvas, { left: pad, top: pad, right: pad, bottom: pad })
+  if (wide) layer.clearRect(0, 0, width, height)
+  layer.filter = `blur(${radius}px)`
+  if (wide) layer.drawImage(wide, -pad, -pad)
+  else layer.drawImage(layer.canvas, 0, 0)
+  layer.filter = 'none'
 }
 
 function mulberry32(seed: number): () => number {
@@ -385,6 +423,8 @@ function applyChroma(dest: CanvasRenderingContext2D, width: number, height: numb
     ch.fillStyle = '#000000'
     ch.fillRect(0, 0, width, height)
     ch.drawImage(src.canvas, dx, 0)
+    // The strip the shift leaves open continues the edge column.
+    ch.drawImage(src.canvas, dx < 0 ? width - 1 : 0, 0, 1, height, dx < 0 ? width - shift : 0, 0, shift, height)
     ch.globalCompositeOperation = 'multiply'
     ch.fillStyle = color
     ch.fillRect(0, 0, width, height)
@@ -454,17 +494,13 @@ function applyBloom(
   const dx = grid ? Math.ceil(grid.x * bw / fw) - grid.x * bw / fw : 0
   const dy = grid ? Math.ceil(grid.y * bh / fh) - grid.y * bh / fh : 0
   const small = layerFor(dest as unknown as Canvas2D, Math.ceil(sw + dx), Math.ceil(sh + dy), 4)
-  small.save()
-  small.globalCompositeOperation = 'source-over'
-  small.filter = radius > 0 ? `blur(${radius}px)` : 'none'
   small.drawImage(source, dx, dy, sw, sh)
-  small.restore()
+  blurLayer(dest as unknown as Canvas2D, small, radius)
   dest.save()
   dest.globalCompositeOperation = 'screen'
   dest.globalAlpha *= alpha
   dest.filter = 'none'
-  if (grid) dest.drawImage(small.canvas, dx, dy, sw, sh, 0, 0, outputWidth, outputHeight)
-  else dest.drawImage(small.canvas, 0, 0, outputWidth, outputHeight)
+  dest.drawImage(small.canvas, dx, dy, sw, sh, 0, 0, outputWidth, outputHeight)
   dest.restore()
 }
 
@@ -539,12 +575,12 @@ function applyBlur(dest: CanvasRenderingContext2D, width: number, height: number
     h = Math.max(1, Math.round(h / 2))
   }
   const layer = layerFor(key, w, h, step > 1 ? 5 : 2)
-  if (step > 1) layer.filter = `blur(${radius / step}px)`
   layer.drawImage(source, 0, 0, w, h)
+  blurLayer(key, layer, radius / step)
   dest.save()
   dest.globalCompositeOperation = 'source-over'
   dest.globalAlpha = 1
-  dest.filter = step > 1 ? 'none' : `blur(${radius}px)`
+  dest.filter = 'none'
   dest.drawImage(layer.canvas, 0, 0, width, height)
   dest.restore()
 }
@@ -613,17 +649,17 @@ function hasFrameEffect(node: DrawNode): boolean {
   return node.type === 'group' && !node.view && (node.children as readonly DrawNode[]).some(hasFrameEffect)
 }
 
-// Keep the original pixel grid. Only extend it if the destination reaches outside
-// the frame. A nested layer sees its actual destination, including any padding.
-function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, glow: number, rgb: number) {
+// How far the destination reaches outside the frame on each side, in layer pixels (negative inside),
+// and the inverse transform (a–d). A nested layer sees its actual destination, including any padding.
+function frameReach(dest: CanvasRenderingContext2D, env: Env) {
   const { pixelWidth: w, pixelHeight: h, scale } = env
   const m = dest.getTransform?.()
-  if (!m) return
   const dw = dest.canvas.width
   const dh = dest.canvas.height
-  if (!m.b && !m.c && !m.e && !m.f && (m.a === scale || m.a === Math.fround(scale)) && m.d === m.a && dw === w && dh === h) return
-  const det = m.a * m.d - m.b * m.c
-  if (!det) return
+  const det = m ? m.a * m.d - m.b * m.c : 0
+  if (!m || !det || (!m.b && !m.c && !m.e && !m.f && (m.a === scale || m.a === Math.fround(scale)) && m.d === m.a && dw === w && dh === h)) {
+    return { left: 0, right: 0, top: 0, bottom: 0, a: 1, b: 0, c: 0, d: 1 }
+  }
   // Inverse transform from destination pixels to source pixels.
   const a = (w / env.width) * m.d / det
   const b = -(h / env.height) * m.b / det
@@ -635,18 +671,29 @@ function layerPadding(dest: CanvasRenderingContext2D, env: Env, blur: number, gl
   const right = x + Math.max(0, a * dw) + Math.max(0, c * dh) - w
   const top = -y - Math.min(0, b * dw) - Math.min(0, d * dh)
   const bottom = y + Math.max(0, b * dw) + Math.max(0, d * dh) - h
-  if (Math.max(left, right, top, bottom) <= 1e-6) return
+  return { left, right, top, bottom, a, b, c, d }
+}
+
+// Rounding in the transform must not count as reaching outside.
+const REACH_EPSILON = 1e-6
+
+// Keep the original pixel grid. Only extend a side where the destination reaches outside the frame;
+// on the others the edge pixels continue (`extendEdges`).
+function layerPadding(reach: ReturnType<typeof frameReach>, env: Env, blur: number, glow: number, rgb: number) {
+  const { left, right, top, bottom, a, b, c, d } = reach
+  const { pixelWidth: w, pixelHeight: h, scale } = env
+  if (Math.max(left, right, top, bottom) <= REACH_EPSILON) return
 
   // Blur is in destination pixels, bloom in source pixels at quarter resolution.
   const halo = glow > 0 ? 3 * (blur + glow / 2) * scale + 4 : 0
   const padX = 1 + Math.abs(rgb) * scale + Math.max(halo, 3 * blur * scale * (Math.abs(a) + Math.abs(c)))
   const padY = 1 + Math.max(halo, 3 * blur * scale * (Math.abs(b) + Math.abs(d)))
   const step = glow > 0 ? 4 : 1
-  const pad = (v: number) => Math.max(0, Math.ceil(v / step) * step)
-  const l = pad(left + padX)
-  const t = pad(top + padY)
-  const width = w + l + pad(right + padX)
-  const height = h + t + pad(bottom + padY)
+  const pad = (outside: number, margin: number) => outside > REACH_EPSILON ? Math.ceil((outside + margin) / step) * step : 0
+  const l = pad(left, padX)
+  const t = pad(top, padY)
+  const width = w + l + pad(right, padX)
+  const height = h + t + pad(bottom, padY)
   // Fall back to the original frame for extreme zooms (64 MiB per RGBA surface).
   if (!(width <= 8192 && height <= 8192 && width * height <= Math.min(16 * w * h, 2 ** 24))) return
   return { l, t, width, height }
@@ -688,14 +735,7 @@ function fillBounds(node: DrawNode, env?: Env) {
 
 // Margins in layer pixels needed for output spreading beyond the content. Blur is
 // in destination pixels, so use the inverse destination transform as layerPadding does.
-function effectMargins(dest: CanvasRenderingContext2D, env: Env, blur: number, glow: number, rgb: number) {
-  const { pixelWidth: w, pixelHeight: h, scale } = env
-  const m = dest.getTransform?.()
-  const det = m ? m.a * m.d - m.b * m.c : 0
-  const a = m && det ? (w / env.width) * m.d / det : 1
-  const b = m && det ? -(h / env.height) * m.b / det : 0
-  const c = m && det ? -(w / env.width) * m.c / det : 0
-  const d = m && det ? (h / env.height) * m.a / det : 1
+function effectMargins({ a, b, c, d }: ReturnType<typeof frameReach>, scale: number, blur: number, glow: number, rgb: number) {
   const halo = glow > 0 ? 3 * (blur + glow / 2) * scale + 4 : 0
   return {
     x: 2 + Math.abs(rgb) * scale + Math.max(halo, 4 * blur * scale * (Math.abs(a) + Math.abs(c)) + 2),
@@ -705,7 +745,7 @@ function effectMargins(dest: CanvasRenderingContext2D, env: Env, blur: number, g
 
 // Crop a layer to the known content plus the filter halo. Cropping starts on an
 // integer layer pixel, preserving the subpixel phase of the original layer grid.
-function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blur: number, glow: number, rgb: number, frame: { l: number; t: number; width: number; height: number }) {
+function layerCrop(dest: CanvasRenderingContext2D, reach: ReturnType<typeof frameReach>, env: Env, node: DrawNode, blur: number, glow: number, rgb: number, frame: { l: number; t: number; width: number; height: number }) {
   const bounds = fillBounds(node, env)
   if (!bounds) return
   // Skia picks its sampling by image size when an upright paste is slightly off 1:1 (a rounded
@@ -713,7 +753,7 @@ function layerCrop(dest: CanvasRenderingContext2D, env: Env, node: DrawNode, blu
   const m = dest.getTransform?.()
   const nearUnit = (s: number) => Math.abs(Math.abs(s) - 1) > 1e-6 && Math.abs(Math.abs(s) - 1) < 0.01
   if (!m || (!m.b && !m.c && (nearUnit((m.a * env.width) / env.pixelWidth) || nearUnit((m.d * env.height) / env.pixelHeight)))) return
-  const margin = effectMargins(dest, env, blur, glow, rgb)
+  const margin = effectMargins(reach, env.scale, blur, glow, rgb)
   const x0 = frame.l + bounds.left * env.scale - margin.x
   const y0 = frame.t + bounds.top * env.scale - margin.y
   const x1 = frame.l + bounds.right * env.scale + margin.x
@@ -760,14 +800,7 @@ function pixelBounds(bytes: Uint8Array, width: number, height: number) {
 
 // Skia allocates the filter surface from the destination clip. Keep the original
 // source and sampling transform: moving the image can change subpixel rounding.
-function clipBlur(dest: CanvasRenderingContext2D, canvas: HTMLCanvasElement, sigma: number, path?: DrawNode, env?: Env, known?: { left: number; top: number; right: number; bottom: number }) {
-  const source = canvas as unknown as { data?: () => Uint8Array }
-  if (!source.data || !dest.getTransform || !(sigma > 0 && sigma <= 32)) return
-  const { width, height } = canvas
-  const bounds = known ?? (path && fillBounds(path, env)) ?? pixelBounds(source.data(), width, height)
-  if (!bounds) return
-  const { left, right, top, bottom } = bounds
-  if (right <= 0 || bottom <= 0 || left >= width || top >= height) return 'empty'
+function clipBlur(dest: CanvasRenderingContext2D, { left, right, top, bottom }: Sides, sigma: number) {
   const { a, b, c, d, e, f } = dest.getTransform()
   // Allow two source pixels for interpolation, then the blur in device pixels.
   const dx = (right - left + 4) / 2, dy = (bottom - top + 4) / 2
@@ -793,11 +826,12 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const { width, height, pixelWidth, pixelHeight, frame, scale } = env
   const dest = ctx as unknown as CanvasRenderingContext2D
   // drawEffect requires the original frame size and origin. Only scan on expansion.
-  const expansion = layerPadding(dest, env, blur, glow, rgb)
+  const reach = frameReach(dest, env)
+  const expansion = layerPadding(reach, env, blur, glow, rgb)
   const frameEffect = hasFrameEffect(node)
   const padding = expansion && !frameEffect ? expansion : undefined
   const full = padding ?? { l: 0, t: 0, width: pixelWidth, height: pixelHeight }
-  const crop = frameEffect || blend || glow ? undefined : layerCrop(dest, env, node, blur, glow, rgb, full)
+  const crop = frameEffect || blend || glow ? undefined : layerCrop(dest, reach, env, node, blur, glow, rgb, full)
   if (crop === 'empty') return
   const { l, t, width: w, height: h } = full
   const ox = crop ? crop.x : 0
@@ -826,15 +860,33 @@ function drawNode(ctx: Canvas2D, node: DrawNode, env: Env): void {
   const outW = cw * unitX
   const outH = ch * unitY
   if (blend) dest.globalCompositeOperation = blend === 'add' ? 'lighter' : blend
-  if (blur > 0 && !glow && !blend && dest.globalCompositeOperation === 'source-over' && unitX === 1 && unitY === 1) {
-    if (clipBlur(dest, layer.canvas, blur * scale, !crop && !padding && scale === 1 ? node : undefined, env, crop?.content) === 'empty') {
-      dest.restore()
-      return
+  if (blur > 0) {
+    const sigma = blur * scale
+    const pixels = layer.canvas as unknown as { data?: () => Uint8Array }
+    const clips = !!pixels.data && !!dest.getTransform && sigma <= 32 && !glow && !blend &&
+      dest.globalCompositeOperation === 'source-over' && unitX === 1 && unitY === 1
+    const bounds = clips
+      ? crop?.content ?? (!padding && scale === 1 ? fillBounds(node, env) : undefined) ?? pixelBounds(pixels.data!(), cw, ch)
+      : undefined
+    if (bounds && (bounds.right <= 0 || bounds.bottom <= 0 || bounds.left >= cw || bounds.top >= ch)) return dest.restore()
+    // Sides where the content is cut by the frame, not by its own shape.
+    const margin = effectMargins(reach, scale, blur, 0, 0)
+    const side = (cut: boolean, outside: number, spread: number) =>
+      cut && outside <= REACH_EPSILON ? Math.max(0, Math.ceil(outside + spread)) : 0
+    const beyond = {
+      left: side(ox === 0 && !(bounds && bounds.left > 0), reach.left, margin.x),
+      top: side(oy === 0 && !(bounds && bounds.top > 0), reach.top, margin.y),
+      right: side(ox + cw === w && !(bounds && bounds.right < cw), reach.right, margin.x),
+      bottom: side(oy + ch === h && !(bounds && bounds.bottom < ch), reach.bottom, margin.y),
     }
-  }
-  if (blur > 0) dest.filter = `blur(${blur * scale}px)`
-  dest.drawImage(layer.canvas, 0, 0, outW, outH)
-  dest.filter = 'none'
+    const extended = beyond.left || beyond.top || beyond.right || beyond.bottom
+    const picture = extended ? extendEdges(ctx, layer.canvas, beyond) : undefined
+    if (bounds) clipBlur(dest, bounds, sigma)
+    dest.filter = `blur(${sigma}px)`
+    if (picture) dest.drawImage(picture, -beyond.left * unitX, -beyond.top * unitY, picture.width * unitX, picture.height * unitY)
+    else dest.drawImage(layer.canvas, 0, 0, outW, outH)
+    dest.filter = 'none'
+  } else dest.drawImage(layer.canvas, 0, 0, outW, outH)
   if (glow > 0) applyBloom(dest, layer.canvas, cw, ch, glow / 100, ((blur + glow / 2) / 4) * scale, outW, outH, grid)
   dest.restore()
 }

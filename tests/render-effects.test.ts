@@ -205,12 +205,19 @@ test('EffectNode: 大きいぼかしは縮めて掛けても、全解像度で�
   for (const radius of [8, 24]) {
     const full = createCanvas(320, 240)
     const ctx = full.getContext('2d')
-    const copy = createCanvas(320, 240)
-    const c = copy.getContext('2d')
-    c.putImageData(new ImageData(new Uint8ClampedArray(sharp.data), 320, 240), 0, 0)
-    ctx.drawImage(copy, 0, 0)
+    // 画面の外は、縁の画素が続くものとしてぼかす。
+    const m = radius * 4
+    const wide = new ImageData(320 + m * 2, 240 + m * 2)
+    for (let y = 0; y < wide.height; y++) {
+      for (let x = 0; x < wide.width; x++) {
+        const from = (Math.min(239, Math.max(0, y - m)) * 320 + Math.min(319, Math.max(0, x - m))) * 4
+        wide.data.set(sharp.data.subarray(from, from + 4), (y * wide.width + x) * 4)
+      }
+    }
+    const copy = createCanvas(wide.width, wide.height)
+    copy.getContext('2d').putImageData(wide, 0, 0)
     ctx.filter = `blur(${radius}px)`
-    ctx.drawImage(copy, 0, 0)
+    ctx.drawImage(copy, -m, -m)
     const want = full.data()
     const got = shoot(comp(radius), {}, 0).data
     let sum = 0
