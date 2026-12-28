@@ -38,6 +38,18 @@ try {
     out.frames[f] = canvas.toDataURL('image/png')
   }
   await assets.dispose()
+  const pair = composition({ width: 128, height: 48, fps: 10, duration: 10, render: () => [
+    video('/clip.mp4', { width: 64 }), video('/clip.mp4', { x: 64, width: 64, trim: [1] }),
+  ] })
+  const paired = await loadAssets(pair, {}, browserPlatform)
+  try {
+    canvas.width = pair.width
+    await prepareFrame(pair, {}, 0, paired)
+    drawFrame(ctx, pair, {}, 0, paired)
+    out.frames.pair = canvas.toDataURL('image/png')
+  } finally {
+    await paired.dispose()
+  }
   await post(out)
 } catch (e) {
   await post({ error: String(e && e.stack || e) })
@@ -126,6 +138,12 @@ test('動画ノード: ブラウザーと Node で同じコマが同じ見た目
     assert.equal(got.error, undefined, got.error)
     assert.deepEqual(got.failures, [], 'ブラウザーで素材の読み込みに失敗')
     t.diagnostic(`diag: ${JSON.stringify(got.diag)}`)
+
+    const pair = await shotFromPng(Buffer.from(got.frames.pair!.split(',')[1]!, 'base64'))
+    const [r, g, b] = pair.px(32, 24)
+    const [r2, g2, b2] = pair.px(96, 24)
+    assert.ok(isRed(r, g, b))
+    assert.ok(isGreen(r2, g2, b2))
 
     // Node 側
     const comp = composition({ width: 64, height: 48, fps: 10, duration: 30, render: () => video(clip) })
