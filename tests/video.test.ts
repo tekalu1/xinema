@@ -131,6 +131,19 @@ test('playbackRate: 速さだけ時間が進む', opt, async () => {
   }
 })
 
+test('途中から開くときも同じコマを再び読むときも色の境目を越えない', opt, async () => {
+  const c = comp(30, () => video(clip))
+  const assets = await loadAssets(c, {}, nodePlatform)
+  try {
+    for (const [frame, matches] of [[19, isGreen], [19, isGreen], [20, isBlue], [9, isRed], [10, isGreen]] as const) {
+      const { r, g, b } = await centerPixel(c, assets, frame)
+      assert.ok(matches(r, g, b), `コマ ${frame}: (${r},${g},${b})`)
+    }
+  } finally {
+    await assets.dispose()
+  }
+})
+
 test('前へ戻る seek でも正しいコマになる', opt, async () => {
   const c = comp(30, () => video(clip))
   const assets = await loadAssets(c, {}, nodePlatform)
