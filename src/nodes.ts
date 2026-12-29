@@ -305,6 +305,11 @@ export type SoundNode = {
    * 省くと元の左右のまま。Web Audio の `StereoPannerNode` と同じ計算（モノラルは左右に広げてから）。
    */
   readonly pan?: (frame: number) => number
+  /**
+   * false なら、ブラウザーの再生機はこの音がそろうのを待たずに始め、読めたときの位置から重ねる
+   * （声の下の BGM など）。書き出しには関係しない。
+   */
+  readonly wait?: boolean
 }
 
 /**

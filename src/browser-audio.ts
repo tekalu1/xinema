@@ -219,10 +219,13 @@ export async function createBrowserAudio<P>(
     return best
   }
   const queue = [...srcs]
+  // 同じ近さなら、再生機が待つ音を先に読む
+  const waited = new Set(tracks.filter((t) => t.wait !== false).map((t) => t.src))
+  const rank = (src: string, frame: number) => distance(src, frame) * 2 + (waited.has(src) ? 0 : 1)
   const next = () => {
     const at = nowFrame()
     let best = 0
-    for (let i = 1; i < queue.length; i++) if (distance(queue[i] as string, at) < distance(queue[best] as string, at)) best = i
+    for (let i = 1; i < queue.length; i++) if (rank(queue[i] as string, at) < rank(queue[best] as string, at)) best = i
     return queue.splice(best, 1)[0] as string
   }
 
@@ -231,7 +234,7 @@ export async function createBrowserAudio<P>(
   let waiters: { frame: number; resolve: () => void }[] = []
   const ready = (frame: number) =>
     Boolean(signal?.aborted) ||
-    tracks.every((t) => settled.has(t.src) || t.start >= frame + fps || frame >= t.start + t.duration)
+    tracks.every((t) => t.wait === false || settled.has(t.src) || t.start >= frame + fps || frame >= t.start + t.duration)
   const checkWaiters = () => {
     waiters = waiters.filter((w) => {
       if (!ready(w.frame)) return true

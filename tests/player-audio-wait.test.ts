@@ -204,6 +204,34 @@ await run('shared', async () => {
   return got
 })
 
+// 5. wait: false の音は待たない。同じ近さなら、待つ音を先に読む
+await run('optional', async () => {
+  const ctx = new OfflineAudioContext(2, 48000, 48000)
+  const comp = composition({ ...size, duration: 90, render: () => [
+    sound('/late.wav?opt', { wait: false }),
+    sound('/song.wav?opt'),
+  ] })
+  const bgm = makeGate()
+  const songDecoded = makeGate()
+  const decode = ctx.decodeAudioData.bind(ctx)
+  ctx.decodeAudioData = (bytes) => decode(bytes).then((b) => { if (b.duration < 10) songDecoded.release(); return b })
+  const order = []
+  const load = async (src, signal) => {
+    order.push(src)
+    if (src.includes('late')) await bgm.promise
+    return (await origFetch(src)).arrayBuffer()
+  }
+  const audio = await createBrowserAudio(ctx, comp, {}, { load, background: true, concurrency: 1 })
+  // 先に読むのが待つ音でなければ、ここで song は解読されない（試験の時間切れで落ちる）
+  await songDecoded.promise
+  await wait(0)
+  const got = { first: order[0], ready: audio.ready(0) }
+  bgm.release()
+  await audio.done
+  got.failures = audio.failures.length
+  return got
+})
+
 await post(result)
 </script>`
 
@@ -219,6 +247,7 @@ type Result = {
     cancelled: { frame: number; playing: boolean }
   }
   stall: Failed & { frame: number; late: { length: number; delay: number; offset: number } }
+  optional: Failed & { first: string; ready: boolean; failures: number }
   shared: Failed & { pending: boolean; near: boolean; far: boolean; all: boolean; failures: number; calls: number; abortedWhenNobodyWaits: boolean }
 }
 
@@ -274,6 +303,12 @@ test('描くのが止まっている間に読めた音は、時計の位置か�
   // 音はコマ 45（1.5 秒）から。2.5 秒より後に読めたので、すぐに 1 秒以上先から鳴る
   assert.ok(stall.late.offset > 0.9, `音の頭出しが ${stall.late.offset} 秒（最後に描いたコマから鳴らしている）`)
   assert.ok(Math.abs(stall.late.delay) < 0.001, `遅れて読めた音を ${stall.late.delay} 秒後に鳴らした`)
+})
+
+test('wait: false の音は待たず、待つ音を先に読む', { skip, timeout: 90_000 }, async () => {
+  const { optional } = await getResult()
+  assert.equal(optional.error, undefined, optional.error)
+  assert.deepEqual(optional, { first: '/song.wav?opt', ready: true, failures: 0 })
 })
 
 test('共有している読み込みは片方がやめても続き、そろったかは今のコマの近くの音で決まる', { skip, timeout: 90_000 }, async () => {
