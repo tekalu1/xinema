@@ -20,7 +20,7 @@ export type BrowserAudioOptions = {
   signal?: AbortSignal
   /** 同時にデコードする数。既定は全部。 */
   concurrency?: number
-  /** 今のコマ（近い音から読む）。 */
+  /** 今のコマ（近い音から読む。鳴っている途中で読めた音は、この位置から鳴らす）。小数のコマでもよい。 */
   frame?: () => number
   /**
    * 読み込みを待たずに返す。返したあとも近い音から順にデコードし、鳴っている途中で読めた音は
@@ -43,6 +43,47 @@ export type BrowserAudio = {
   readonly failures: readonly BrowserAudioFailure[]
   /** 音を全部読み込み（デコード）終えたら解決する（`background` のときだけ）。 */
   readonly done?: Promise<void>
+  /**
+   * コマ `frame` から鳴らし始めるのに要る音（そのコマと、続く 1 秒で鳴る音）がそろったか。
+   * 読めなかった音と、読み込みをやめた後は「そろった」とみなす。無ければ、いつでもそろっている扱い。
+   */
+  ready?(frame: number): boolean
+  /** `ready(frame)` が真になったら解決する。 */
+  whenReady?(frame: number): Promise<void>
+}
+
+// 共有しているデコードへの参加（`cache` の Promise ごと）。読み込みは、待っている側が全部やめるまで中断しない
+const joins = new WeakMap<Promise<AudioBuffer>, (signal?: AbortSignal) => boolean>()
+
+/** `src` を読んでデコードする。`cache` にあれば（読み込み中でも）それを使う。 */
+function sharedDecode(
+  ctx: BaseAudioContext,
+  src: string,
+  load: NonNullable<BrowserAudioOptions['load']>,
+  cache: Map<string, Promise<AudioBuffer>> | undefined,
+  signal: AbortSignal | undefined,
+): Promise<AudioBuffer> {
+  const cached = cache?.get(src)
+  if (cached && joins.get(cached)?.(signal) !== false) return cached
+  const controller = new AbortController()
+  let wanted = 0
+  /** 読み込みを中断した後なら false（読み直す）。 */
+  const join = (s?: AbortSignal) => {
+    if (controller.signal.aborted) return false
+    wanted++
+    s?.addEventListener('abort', () => --wanted === 0 && controller.abort(), { once: true })
+    return true
+  }
+  join(signal)
+  const p = (async () => ctx.decodeAudioData(await load(src, controller.signal)))()
+  if (cache) {
+    joins.set(p, join)
+    cache.set(src, p)
+    p.catch(() => {
+      if (cache.get(src) === p) cache.delete(src) // 失敗は覚えない
+    })
+  }
+  return p
 }
 
 /**
@@ -166,42 +207,64 @@ export async function createBrowserAudio<P>(
     startTracks(tracks, frame)
   }
 
-  // 今のコマに近い音から読む（同じ近さなら、先に出てくる音が先）
-  const firstStart = (src: string) => {
-    let first = Infinity
-    for (const track of tracks) if (track.src === src) first = Math.min(first, track.start)
-    return first
-  }
+  // 今のコマに近い音から読む（同じ近さなら、先に出てくる音が先）。読み込みの間に位置が移ったら、次に読む音を選び直す
   const nowFrame = () => options.frame?.() ?? position
-  const queue = [...srcs].sort((a, b) => Math.abs(firstStart(a) - nowFrame()) - Math.abs(firstStart(b) - nowFrame()))
+  const distance = (src: string, frame: number) => {
+    let best = Infinity
+    for (const t of tracks) {
+      if (t.src !== src) continue
+      const end = t.start + t.duration
+      best = Math.min(best, frame < t.start ? t.start - frame : frame >= end ? frame - end + 1 : 0)
+    }
+    return best
+  }
+  const queue = [...srcs]
+  // 同じ近さなら、再生機が待つ音を先に読む
+  const waited = new Set(tracks.filter((t) => t.wait !== false).map((t) => t.src))
+  const rank = (src: string, frame: number) => distance(src, frame) * 2 + (waited.has(src) ? 0 : 1)
+  const next = () => {
+    const at = nowFrame()
+    let best = 0
+    for (let i = 1; i < queue.length; i++) if (rank(queue[i] as string, at) < rank(queue[best] as string, at)) best = i
+    return queue.splice(best, 1)[0] as string
+  }
+
+  // そろった（読めた・読めないと分かった）音と、そろうのを待っている呼び出し
+  const settled = new Set<string>()
+  let waiters: { frame: number; resolve: () => void }[] = []
+  const ready = (frame: number) =>
+    Boolean(signal?.aborted) ||
+    tracks.every((t) => t.wait === false || settled.has(t.src) || t.start >= frame + fps || frame >= t.start + t.duration)
+  const checkWaiters = () => {
+    waiters = waiters.filter((w) => {
+      if (!ready(w.frame)) return true
+      w.resolve()
+      return false
+    })
+  }
+  signal?.addEventListener('abort', checkWaiters, { once: true })
 
   const worker = async () => {
     while (queue.length) {
       if (signal?.aborted) return
-      const src = queue.shift() as string
+      const src = next()
       try {
-        let decoded = cache?.get(src)
-        if (!decoded) {
-          const p = (async () => ctx.decodeAudioData(await load(src, signal)))()
-          decoded = p
-          if (cache) {
-            cache.set(src, p)
-            p.catch(() => {
-              if (cache.get(src) === p) cache.delete(src) // 失敗は覚えない
-            })
-          }
-        }
-        const buffer = await decoded
+        const buffer = await sharedDecode(ctx, src, load, cache, signal)
         if (signal?.aborted) return // 中断した: デコードの結果は捨てる
         buffers.set(src, buffer)
+        settled.add(src)
         // 鳴っている途中で読めた音は、そのときの位置から遅れて鳴らす
         if (playing) startTracks(
           tracks.filter((t) => t.src === src),
           nowFrame(),
         )
       } catch (error) {
-        if (!signal?.aborted) failures.push({ src, error })
+        if (!signal?.aborted) {
+          failures.push({ src, error })
+          settled.add(src)
+        }
       }
+      checkWaiters()
     }
   }
   const workers = Math.max(1, Math.min(options.concurrency ?? queue.length, queue.length || 1))
@@ -222,5 +285,10 @@ export async function createBrowserAudio<P>(
     },
     failures,
     ...(options.background ? { done: loading } : {}),
+    ready,
+    whenReady(frame) {
+      if (ready(frame)) return Promise.resolve()
+      return new Promise<void>((resolve) => waiters.push({ frame, resolve }))
+    },
   }
 }

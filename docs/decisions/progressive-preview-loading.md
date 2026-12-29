@@ -1,5 +1,5 @@
 ---
-title: The browser preview draws the current frame before all assets are loaded
+title: The browser preview draws early but waits for the sound at the playhead before playing
 area: app
 paths:
   - src/progressive.ts
@@ -10,12 +10,12 @@ enforced_by:
 
 ## 決定
 
-The browser preview loads assets progressively and never blocks the clock on them: the first frame is drawn once the images and videos visible there are settled, missing ones draw the existing placeholder and are filled in on arrival, and seeks re-prioritize the remaining work. `destroy()` and `setProps()` abort what is no longer needed. The Node export keeps loading everything before drawing.
+The browser preview draws the first frame once the images and videos visible there are settled; missing ones draw a placeholder and never block the clock. Only audio does: it loads from the start, and `play()` waits until the sounds at the playhead are decoded or have failed. The Node export loads everything before drawing.
 
 ## 理由
 
-A preview exists to show the first frame quickly. Waiting for the whole composition leaves a large scene blank for seconds (30 images and 30 audio clips: about 2.5 s before, 0.3 s after). Filling in placeholders keeps playback timing honest, and the export keeps its all-then-draw order so output is unchanged.
+A preview exists to show the first frame quickly (a 30-image scene: about 2.5 s when waiting for all of it, 0.3 s without). A missing picture is visibly a placeholder, but a picture running ahead in silence reads as broken audio, and a music video is one long song.
 
 ## 守り方
 
-New preview code reads through `ProgressiveAssets`; `tests/player-progressive.test.ts` and `tests/progressive.test.ts` pin the first-frame gate, re-prioritization and abort behavior, and the player tests pin the audio call order. Changing the policy means changing this decision and those tests together.
+`tests/player-progressive.test.ts`, `tests/progressive.test.ts` and `tests/player-audio-wait.test.ts` pin the first-frame gate, re-prioritization, abort and the audio wait. Change them together with this decision.

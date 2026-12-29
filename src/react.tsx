@@ -6,7 +6,7 @@ import type { Composition } from './composition.ts'
 import type { AssetFailure, Platform } from './assets.ts'
 import { createPlayer } from './player.ts'
 import type { AssetProgress } from './progressive.ts'
-import type { Player, PlayerAudioOption, PlayerPreloadOption } from './player.ts'
+import type { Player, PlayerAudioOption, PlayerOptions, PlayerPreloadOption } from './player.ts'
 
 export type PreviewProps<P> = {
   comp: Composition<P>
@@ -28,6 +28,8 @@ export type PreviewProps<P> = {
   audio?: PlayerAudioOption<P>
   /** 素材の先読み（同時に読む数）。 */
   preload?: PlayerPreloadOption
+  /** 音のバイト列の取り方。`Player` の `audioLoad` と同じ。再生機を作るときの値を使う。 */
+  audioLoad?: PlayerOptions<P>['audioLoad']
   className?: string
   /** canvas の大きさは場面の大きさ（画素）。見た目の大きさは CSS で決める。 */
   style?: CSSProperties
@@ -40,6 +42,8 @@ export type PreviewHandle<P> = {
   readonly ready: Promise<void>
   readonly frame: number
   readonly playing: boolean
+  /** 音がそろうのを待って、時計を止めている。 */
+  readonly waiting: boolean
   readonly duration: number
   /** 素材の読み込みの進み具合。 */
   readonly progress: AssetProgress
@@ -87,6 +91,9 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       get playing() {
         return playerRef.current?.playing ?? false
       },
+      get waiting() {
+        return playerRef.current?.waiting ?? false
+      },
       get duration() {
         return playerRef.current?.duration ?? 0
       },
@@ -122,6 +129,7 @@ function PreviewInner<P>(p: PreviewProps<P>, ref: ForwardedRef<PreviewHandle<P>>
       ...(p.platform && { platform: p.platform }),
       ...(p.audio !== undefined && { audio: p.audio }),
       ...(p.preload && { preload: p.preload }),
+      ...(cur.audioLoad && { audioLoad: cur.audioLoad }),
       ...(p.playbackScale !== undefined && { playbackScale: p.playbackScale }),
     })
     playerRef.current = player

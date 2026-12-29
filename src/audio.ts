@@ -20,6 +20,8 @@ export type AudioTrack = {
   readonly volume: (frame: number) => number
   /** 「鳴り始めから数えたコマ」→ 左右の位置（-1〜1）。無ければ元の左右のまま。 */
   readonly pan?: (frame: number) => number
+  /** false なら、再生機はこの音がそろうのを待たない（`sound` の `wait`）。 */
+  readonly wait?: false
 }
 
 function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
@@ -28,7 +30,7 @@ function trackOf(node: SoundNode, start: number, end: number): AudioTrack {
   const [ts, te] = node.trim ?? [0]
   const trim = te === undefined || !Number.isFinite(te) ? { start: ts } : { start: ts, end: te }
   const track = { src: node.src, start, duration: end - start, trim, loop: node.loop ?? false, playbackRate: 1, volume }
-  return node.pan ? { ...track, pan: node.pan } : track
+  return { ...track, ...(node.pan && { pan: node.pan }), ...(node.wait === false && { wait: false as const }) }
 }
 
 function trackOfVideo(node: VideoNode, start: number, end: number): AudioTrack {

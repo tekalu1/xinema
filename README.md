@@ -172,7 +172,7 @@ A `group` with `view` draws its children as a picture of the whole canvas, shrun
 
 ## Audio
 
-Add `sound('./music.mp3', { volume: 0.5 })` to a `seq` (or use `video(src, { muted: false })`). `renderVideo` then mixes the audio and muxes it into the MP4 automatically; pass `audio: false` to disable it, or `audio: 'file.m4a'` to use your own track. In the browser, pass an `AudioContext` as the player's `audio` option (or `<Preview audio>`) and call `audioContext.resume()` from a user gesture. Audio is muted when `playbackRate` is not `1`.
+Add `sound('./music.mp3', { volume: 0.5 })` to a `seq` (or use `video(src, { muted: false })`). `renderVideo` then mixes the audio and muxes it into the MP4 automatically; pass `audio: false` to disable it, or `audio: 'file.m4a'` to use your own track. In the browser, pass an `AudioContext` as the player's `audio` option (or `<Preview audio>`) and call `audioContext.resume()` from a user gesture. Audio is muted when `playbackRate` is not `1`. Audio loading starts when the player is created, and `play()` holds the clock until the sounds at the current position are decoded (`player.waiting`, `waiting` event), so the picture does not run ahead in silence. Give a sound `wait: false` (music under a narration, say) to start without it; it joins at the current position once decoded. Pass `audioLoad` to share the audio bytes with your own fetches.
 
 ## API
 
