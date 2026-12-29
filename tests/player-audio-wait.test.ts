@@ -82,11 +82,15 @@ await run('order', async () => {
   await first
   await wait(200)
   const farWhileAudioPending = loads.includes('/far.png')
+  // 音がそろう前に props が差し替わっても（作品の解析が後から届くなど）、同じように待たせる
+  await pl.setProps({ v: 1 })
+  await wait(200)
+  const farAfterNewProps = loads.includes('/far.png')
   song.release()
   await pl.ready
   const farAfterAudio = loads.includes('/far.png')
   pl.destroy()
-  return { songBeforeFirstFrame, farWhileAudioPending, farAfterAudio }
+  return { songBeforeFirstFrame, farWhileAudioPending, farAfterNewProps, farAfterAudio }
 })
 
 // 2. 音がそろう前の play() は時計を止めて待つ。待っている間の pause() は取り消し
@@ -205,7 +209,7 @@ await post(result)
 
 type Failed = { error?: string }
 type Result = {
-  order: Failed & { songBeforeFirstFrame: number; farWhileAudioPending: boolean; farAfterAudio: boolean }
+  order: Failed & { songBeforeFirstFrame: number; farWhileAudioPending: boolean; farAfterNewProps: boolean; farAfterAudio: boolean }
   hold: Failed & {
     held: { frame: number; waiting: boolean; playing: boolean; events: string[] }
     paused: { waiting: boolean; playing: boolean; events: string[] }
@@ -248,6 +252,7 @@ test('音は最初のコマを待たずに取り始め、遠い絵は始めの�
   assert.equal(order.error, undefined, order.error)
   assert.equal(order.songBeforeFirstFrame, 1, '最初のコマを描くまで音を取り始めない')
   assert.equal(order.farWhileAudioPending, false, '音がそろう前に遠い絵を読み始めた')
+  assert.equal(order.farAfterNewProps, false, 'props を差し替えたら、音がそろう前に遠い絵を読み始めた')
   assert.equal(order.farAfterAudio, true, '音がそろった後に遠い絵を読んでいない')
 })
 

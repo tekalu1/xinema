@@ -495,7 +495,9 @@ export function createPlayer<P>(
       }
       const nextDuration = compositionMeta(comp, next).durationInFrames
       const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
-      const s = createSession(next)
+      // 差し替えた期間も、新しい音が今の位置でそろうまで遠い素材を待たせる（開いた直後の差し替えで外れないように）
+      let holdUntil!: (until: unknown) => void
+      const s = createSession(next, audioOpt ? new Promise<unknown>((resolve) => (holdUntil = resolve)) : undefined)
       pendingSession = s
       s.loader.focus(nextFrame)
       await s.loader.whenSettled(nextFrame)
@@ -514,6 +516,7 @@ export function createPlayer<P>(
         await s.dispose()
         return
       }
+      holdUntil?.(au?.whenReady?.(nextFrame))
       const prev = session
       const prevAudio = audio
       pendingSession = undefined
