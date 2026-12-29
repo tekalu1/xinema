@@ -32,7 +32,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const pixel = (c) => Array.from(c.getContext('2d').getImageData(16, 16, 1, 1).data).slice(0, 3)
 const result = {}
 try {
-  // 1. 最初のコマは全体を待たず、遅い音源の取得も初回描画のあとに始める。destroy で残りの取得を止める
+  // 1. 最初のコマは全体を待たず、遅い音源は先に取り始めるが初回描画は待たない。destroy で残りの取得を止める
   {
     const loads = []
     let aborted = 0
@@ -186,7 +186,7 @@ after(async () => {
   if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
 })
 
-test('最初のコマは全体と音源を待たずに描き、destroy で残りの取得を止める', { skip, timeout: 60_000 }, async () => {
+test('最初のコマは全体と音源を待たずに描き（音源は先に取り始め）、destroy で残りの取得を止める', { skip, timeout: 60_000 }, async () => {
   const r = await getResult()
   assert.equal(r.error, undefined, r.error)
   const f = r.firstFrame
@@ -195,7 +195,7 @@ test('最初のコマは全体と音源を待たずに描き、destroy で残り
   assert.deepEqual(f.px, [255, 0, 0], '最初のコマの絵が違う')
   assert.ok(f.loads.includes('/slow.png'), '後ろの素材を読み始めていない')
   assert.equal(f.aborted, 1, 'destroy しても後ろの取得が止まらない')
-  assert.equal(f.audioStartedBeforeFirst, false, '初回描画より前に音源の取得が始まった')
+  assert.equal(f.audioStartedBeforeFirst, true, '音源の取得が初回描画を待っている')
 })
 
 test('未着の画像はプレースホルダで描き、到着後に差し替わって書き出し（Node/Skia）と一致する', { skip, timeout: 60_000 }, async () => {

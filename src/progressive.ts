@@ -16,6 +16,11 @@ export type ProgressiveAssetsOptions = {
   concurrency?: number
   /** 今見ているコマ（読み込みの順番を決める）。既定は 0。 */
   frame?: number
+  /**
+   * `until` が終わる（解決でも棄却でも）まで、今のコマから `lookahead` コマより離れた画像・動画の読み込みを始めない。
+   * 先に届いてほしいもの（曲など）と回線を取り合わないようにする。
+   */
+  hold?: { until: Promise<unknown>; lookahead: number }
   /** 素材の一覧がそろったときに呼ぶ（キャッシュの参照引き継ぎなどに使う）。 */
   onUsage?: (usage: AssetSourceUsage) => void
 }
@@ -169,12 +174,20 @@ export function loadAssetsProgressively<P>(
     checkWaiters()
   }
 
+  let holding = Boolean(options.hold)
+  const release = () => {
+    holding = false
+    if (usage) pump()
+  }
+  void options.hold?.until.then(release, release)
+
   const pump = () => {
     while (!disposed && !signal.aborted && running < concurrency && pending.length > 0) {
       let best = 0
       for (let i = 1; i < pending.length; i++) {
         if (distance(pending[i] as Job) < distance(pending[best] as Job)) best = i
       }
+      if (holding && distance(pending[best] as Job) > (options.hold?.lookahead ?? 0)) break
       const job = pending.splice(best, 1)[0] as Job
       running++
       void runJob(job).finally(() => {
@@ -264,6 +277,7 @@ export function loadAssetsProgressively<P>(
     done,
     focus(frame) {
       focusFrame = frame
+      if (holding && usage) pump()
     },
     settled,
     whenSettled(frame) {

@@ -7,7 +7,7 @@ import type { AssetFailure, Platform } from './assets.ts'
 import { createAssetCache } from './asset-cache.ts'
 import type { AssetScope } from './asset-cache.ts'
 import { createBrowserAudio } from './browser-audio.ts'
-import type { BrowserAudio } from './browser-audio.ts'
+import type { BrowserAudio, BrowserAudioOptions } from './browser-audio.ts'
 import { browserPlatform } from './browser-platform.ts'
 import { drawFrame, prepareFrame } from './draw.ts'
 import type { Canvas2D } from './draw.ts'
@@ -51,15 +51,18 @@ export type PlayerOptions<P = any> = {
   audio?: PlayerAudioOption<P>
   /** 素材の先読み（同時に読む数）。 */
   preload?: PlayerPreloadOption
+  /** 音のバイト列の取り方（`audio` が `true` か `AudioContext` のとき）。既定は `fetch`。呼ぶ側がほかの取得と 1 回にまとめるときに使う。 */
+  audioLoad?: BrowserAudioOptions['load']
 }
 
 /**
  * - `frame`: 描いたとき。引数は描いたコマ（`setProps` の描き直しでも出る）
- * - `play`・`pause`: 時計が動き出した／止めた。引数は、そのときのコマ
+ * - `play`・`pause`: 時計が動き出した／止めた。引数は、そのときのコマ。音を待っている間に `pause()` したときも `pause` が出る
+ * - `waiting`: `play()` の後、今のコマの音がそろうのを待って時計を止めている。そろうと `play` が出る
  * - `seek`: `seek()` を呼んだ。引数は移った先のコマ
  * - `ended`: ループしない再生が最後まで行った。1 回の到達で 1 回だけ出る（`pause` は出ない）
  */
-export type PlayerEvent = 'frame' | 'play' | 'pause' | 'seek' | 'ended'
+export type PlayerEvent = 'frame' | 'play' | 'pause' | 'seek' | 'ended' | 'waiting'
 export type PlayerListener = (frame: number) => void
 
 export interface Player<P> {
@@ -69,6 +72,8 @@ export interface Player<P> {
   readonly frame: number
   /** 再生中（`play()` を呼んだ後、`pause()` か最後まで行くまで）。素材の読み込み中に `play()` したときも true。 */
   readonly playing: boolean
+  /** `play()` の後、今のコマの音がそろうのを待っていて、時計がまだ動いていない。 */
+  readonly waiting: boolean
   /** 全体のコマ数。 */
   readonly duration: number
   readonly failures: readonly AssetFailure[]
@@ -76,7 +81,10 @@ export interface Player<P> {
   readonly progress: AssetProgress
   loop: boolean
   playbackRate: number
-  /** 再生を始める。最後まで行って止まっていたら最初から。最初のコマを描くまで（素材の読み込み中）は、描いた後に時計が動く。 */
+  /**
+   * 再生を始める。最後まで行って止まっていたら最初から。最初のコマを描くまで（素材の読み込み中）は、描いた後に時計が動く。
+   * 音を鳴らす再生機は、今のコマの音がそろうまで時計を動かさない（絵だけが先に進まない）。
+   */
   play(): void
   pause(): void
   /** コマへ移る（範囲に丸める）。再生中なら、そこから続ける。素材は移った先を優先して読む。 */
@@ -126,6 +134,10 @@ export function createPlayer<P>(
   let rate = checkRate(options.playbackRate ?? 1)
   let wantPlay = false // play() が呼ばれている
   let clockOn = false // 時計が動いている
+  let holding = false // 音がそろうのを待っている
+  let audioListed = false // 鳴らす音の一覧ができた（どの音を待つか分かる）
+  let markAudioListed!: () => void
+  const audioList = new Promise<void>((resolve) => (markAudioListed = resolve))
   let startTime = 0
   let startFrame = 0
   let loopCount = 0
@@ -149,6 +161,7 @@ export function createPlayer<P>(
     pause: new Set(),
     seek: new Set(),
     ended: new Set(),
+    waiting: new Set(),
   }
 
   const emit = (e: PlayerEvent, f: number) => {
@@ -223,13 +236,15 @@ export function createPlayer<P>(
     })
   }
 
-  const createSession = (p: P): Session => {
+  const createSession = (p: P, holdUntil?: Promise<unknown>): Session => {
     const controller = new AbortController()
     const scope = cache.scope()
     const loader = loadAssetsProgressively(comp, p, scope.platform, {
       signal: controller.signal,
       ...(options.preload?.concurrency !== undefined && { concurrency: options.preload.concurrency }),
       frame,
+      // 曲を待たせないように、近くに出ない絵と動画は、始めの音がそろってから読む
+      ...(holdUntil && { hold: { until: holdUntil, lookahead: Math.round(fps) } }),
       onUsage: (u) => scope.retain(u.images, u.videos),
     })
     let disposed: Promise<void> | undefined
@@ -259,6 +274,14 @@ export function createPlayer<P>(
     }
   }
 
+  /** 時計の今の位置（小数のコマ）。描くのが止まっていて `frame` が古くても、遅れて読めた音を合う位置から鳴らす。 */
+  const clockFrame = () => {
+    if (!clockOn) return frame
+    const target = startFrame + ((performance.now() - startTime) / 1000) * rate * fps
+    if (loop && duration > 0) return target % duration
+    return Math.min(target, lastFrame())
+  }
+
   const loadAudio = async (p: P, signal?: AbortSignal): Promise<BrowserAudio | undefined> => {
     if (!audioOpt) return undefined
     if (typeof audioOpt === 'function') return audioOpt(comp, p)
@@ -266,40 +289,46 @@ export function createPlayer<P>(
     return createBrowserAudio(audioCtx, comp, p, {
       cache: audioCache,
       ...(signal && { signal }),
-      frame: () => frame,
+      ...(options.audioLoad && { load: options.audioLoad }),
+      frame: clockFrame,
       background: true,
       concurrency: 3,
     })
   }
 
-  const initial = createSession(props)
+  let holdImagesUntil!: (until: unknown) => void
+  const startAudio = new Promise<unknown>((resolve) => (holdImagesUntil = resolve))
+  const initial = createSession(props, audioOpt ? startAudio : undefined)
   session = initial
   assets = initial.loader
   watch(initial)
 
   void drawFirstFrame(initial).then(resolveFirstDraw, rejectFirstDraw)
 
-  // 大きな音源の取得・デコードは最初のコマを描いたあとに始め、全画像の完了を待たずに鳴らせる状態にする。
-  const initialAudio = firstDraw.then(
-    () => (destroyed || session !== initial ? undefined : loadAudio(props, initial.controller.signal)),
-    () => undefined,
-  )
-  initialAudio.catch(() => {})
+  // 音の取得は最初のコマを待たずに始める（再生を押してすぐ鳴らせるように）。最初のコマは音を待たずに描く。
+  const initialAudio = loadAudio(props, initial.controller.signal)
+  holdImagesUntil(initialAudio.then((au) => au?.whenReady?.(frame)))
+  // 一覧ができたら（読めなくても）再生機が持つ。先に props が差し替わっていたら、新しい音はそちらが持つ
+  void initialAudio
+    .catch(() => undefined)
+    .then((au) => {
+      if (destroyed || session !== initial) {
+        au?.stop()
+        return
+      }
+      audio = au
+      // 等倍でないと時計は音を待たずに動くので、一覧より先に等倍へ戻していたら、ここから鳴らす
+      if (!clockOn) audio?.seek(frame)
+      else if (rate === 1) audio?.start(clockFrame())
+      audioListed = true
+      markAudioListed()
+    })
 
   const ready = (async () => {
     await firstDraw
     if (destroyed) return
-    const au = await initialAudio.catch(() => undefined)
-    if (destroyed || session !== initial) {
-      au?.stop()
-      return
-    }
-    audio = au
-    if (clockOn) {
-      if (rate === 1) audio?.start(frame) // play() が音より先に来た
-    } else if (!wantPlay) {
-      audio?.seek(frame)
-    }
+    await initialAudio.catch(() => undefined)
+    if (destroyed || session !== initial) return
     await Promise.all([initial.loader.done, audio?.done])
     if (destroyed || session !== initial) return
     if (!clockOn && wantPlay) startClock()
@@ -316,9 +345,29 @@ export function createPlayer<P>(
     startFrame = frame
     loopCount = 0
   }
+  // 待てる（`whenReady` がある）音だけを待つ
+  const audioReady = () => !audioOpt || rate !== 1 || (audioListed && (!audio?.whenReady || audio.ready?.(frame) !== false))
+  const holdForAudio = () => {
+    if (!holding) {
+      holding = true
+      emit('waiting', frame)
+    }
+    const at = frame
+    void audioList
+      .then(() => audio?.whenReady?.(at))
+      .then(() => {
+        if (wantPlay && !clockOn) startClock()
+      })
+  }
+
   function startClock() {
     if (clockOn || destroyed) return
     if (!loop && frame >= lastFrame() && duration > 0) frame = 0 // 最後まで行って止まっていたら最初から
+    if (!audioReady()) {
+      holdForAudio()
+      return
+    }
+    holding = false
     clockOn = true
     rebase()
     if (rate === 1) audio?.start(frame)
@@ -375,6 +424,9 @@ export function createPlayer<P>(
     get playing() {
       return wantPlay
     },
+    get waiting() {
+      return holding
+    },
     get duration() {
       return duration
     },
@@ -400,6 +452,8 @@ export function createPlayer<P>(
         rebase()
         if (prev === 1 && rate !== 1) audio?.stop()
         else if (prev !== 1 && rate === 1) audio?.start(frame)
+      } else if (holding) {
+        startClock() // 等倍でなければ鳴らさないので、待たない
       }
     },
     play() {
@@ -410,7 +464,10 @@ export function createPlayer<P>(
     pause() {
       if (!wantPlay) return
       wantPlay = false
-      if (clockOn) {
+      if (holding) {
+        holding = false
+        emit('pause', frame)
+      } else if (clockOn) {
         stopClock()
         audio?.stop()
         if (playbackScale < 1) draw(true)
@@ -425,6 +482,7 @@ export function createPlayer<P>(
       audio?.seek(frame)
       if (firstDrawn) draw(true)
       emit('seek', frame)
+      if (holding) startClock() // 移った先の音がそろっていれば、待たずに始める
     },
     async setProps(next) {
       if (destroyed) return
@@ -466,6 +524,8 @@ export function createPlayer<P>(
       duration = nextDuration
       fps = comp.fps
       frame = nextFrame
+      audioListed = true
+      markAudioListed()
       if (playbackScale === 1) applySize(comp.width, comp.height)
       watch(s)
       prev?.stopWatching()
@@ -479,6 +539,7 @@ export function createPlayer<P>(
       drawToken++
       preparing = false
       drawNow(frame, curProps, assets)
+      if (holding) holdForAudio() // 差し替わった音がそろうのを待ち直す
       // 前の期間を手放し終えてから返す（次の setProps が同じ素材を読み直さずに済むように）
       if (prev) await prev.dispose()
     },
