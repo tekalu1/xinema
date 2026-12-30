@@ -96,6 +96,23 @@ export function volumeSamples(track: AudioTrack, count: number): Float32Array {
   return out
 }
 
+const sameSamples = (a: Float32Array | undefined, b: Float32Array | undefined): boolean =>
+  a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => v === b[i]))
+
+/** 2 つの一覧が同じに鳴るか（置き場所・使う範囲・コマごとの音量と左右の位置まで同じ）。 */
+export function sameAudioTracks(a: readonly AudioTrack[], b: readonly AudioTrack[]): boolean {
+  if (a.length !== b.length) return false
+  return a.every((x, i) => {
+    const y = b[i] as AudioTrack
+    const count = Math.ceil(x.duration) + 1
+    return x.src === y.src && x.start === y.start && x.duration === y.duration && x.loop === y.loop &&
+      x.playbackRate === y.playbackRate && x.wait === y.wait &&
+      x.trim.start === y.trim.start && x.trim.end === y.trim.end &&
+      sameSamples(volumeSamples(x, count), volumeSamples(y, count)) &&
+      sameSamples(panSamples(x, count), panSamples(y, count))
+  })
+}
+
 /** 左右の位置を `volumeSamples` と同じコマの並びにする。-1〜1 に丸め、数でない値は中央にする。`pan` が無ければ undefined。 */
 export function panSamples(track: AudioTrack, count: number): Float32Array | undefined {
   const { pan } = track

@@ -5,6 +5,7 @@ import type { Composition } from './composition.ts'
 import { compositionMeta, secondsToFrames } from './composition.ts'
 import type { AssetFailure, Platform } from './assets.ts'
 import { createAssetCache } from './asset-cache.ts'
+import { audioTracks, sameAudioTracks } from './audio.ts'
 import type { AssetScope } from './asset-cache.ts'
 import { createBrowserAudio } from './browser-audio.ts'
 import type { BrowserAudio, BrowserAudioOptions } from './browser-audio.ts'
@@ -89,7 +90,11 @@ export interface Player<P> {
   pause(): void
   /** コマへ移る（範囲に丸める）。再生中なら、そこから続ける。素材は移った先を優先して読む。 */
   seek(frame: number): void
-  /** props を替える。新しい素材を読み終えたら描き直す（読み込み中は前の絵のまま）。続けて呼ぶと、最後の呼び出しだけが反映される。 */
+  /**
+   * props を替える。新しい素材を読み終えたら描き直す（読み込み中は前の絵のまま）。続けて呼ぶと、最後の呼び出しだけが反映される。
+   * 位置と再生の状態は、差し替える時点のもの（読み込み中の `seek`・`pause` も効く。新しい尺の外なら最後のコマ）。
+   * 音の中身が同じなら、鳴っている音は止めない。
+   */
   setProps(props: P): Promise<void>
   /** イベントを聞く。戻り値は解除する関数。 */
   on(event: PlayerEvent, fn: PlayerListener): () => void
@@ -123,6 +128,7 @@ export function createPlayer<P>(
   let pendingSession: Session | undefined
   let assets: ProgressiveAssets | undefined
   let audio: BrowserAudio | undefined
+  let audioController: AbortController | undefined // 今の音の読み込みをやめる合図（音は期間より長く使うことがある）
   let ownedAudioCtx: AudioContext | undefined
   const audioOpt = options.audio
   // デコード済みの音も使い回す（`setProps` のたびに fetch とデコードをやり直さない。使われなくなった音は外す）
@@ -192,10 +198,12 @@ export function createPlayer<P>(
     }
   }
 
-  const draw = (force = true) => {
+  /** 今のコマを描く。動画などの準備が要るときは、描き終える（か別の描きに譲る）と解決する。`evenOnFailure` は準備に失敗しても描く。 */
+  const draw = (force = true, evenOnFailure = false): Promise<void> | undefined => {
     if (!assets || destroyed) return
     if (!assets.needsPrepare) {
       drawToken++
+      preparing = false
       drawNow(frame, curProps, assets)
       return
     }
@@ -206,16 +214,15 @@ export function createPlayer<P>(
     const targetProps = curProps
     const targetAssets = assets
     preparing = true
-    void prepareFrame(comp, targetProps, targetFrame, targetAssets, drawOptions()).then(
-      () => {
-        if (token === drawToken) preparing = false
-        if (destroyed || token !== drawToken || assets !== targetAssets) return
-        drawNow(targetFrame, targetProps, targetAssets)
-      },
-      () => {
-        if (token === drawToken) preparing = false
-      },
-    )
+    const drawPrepared = () => {
+      if (token === drawToken) preparing = false
+      if (destroyed || token !== drawToken || assets !== targetAssets) return
+      drawNow(targetFrame, targetProps, targetAssets)
+    }
+    return prepareFrame(comp, targetProps, targetFrame, targetAssets, drawOptions()).then(drawPrepared, () => {
+      if (evenOnFailure) drawPrepared()
+      else if (token === drawToken) preparing = false
+    })
   }
 
   // 読めた素材が今のコマに出るものなら、まとめて 1 回だけ描き直す
@@ -303,7 +310,10 @@ export function createPlayer<P>(
   assets = initial.loader
   watch(initial)
 
-  void drawFirstFrame(initial).then(resolveFirstDraw, rejectFirstDraw)
+  // 描く前に props が差し替わっていたら、最初の絵は差し替えた側が描く（その前に ready を解決しない）
+  void drawFirstFrame(initial).then(() => {
+    if (session === initial) resolveFirstDraw()
+  }, rejectFirstDraw)
 
   // 音の取得は最初のコマを待たずに始める（再生を押してすぐ鳴らせるように）。最初のコマは音を待たずに描く。
   const initialAudio = loadAudio(props, initial.controller.signal)
@@ -317,6 +327,7 @@ export function createPlayer<P>(
         return
       }
       audio = au
+      audioController = initial.controller
       // 等倍でないと時計は音を待たずに動くので、一覧より先に等倍へ戻していたら、ここから鳴らす
       if (!clockOn) audio?.seek(frame)
       else if (rate === 1) audio?.start(clockFrame())
@@ -340,9 +351,10 @@ export function createPlayer<P>(
     if (raf) cancelAnimationFrame(raf)
     raf = 0
   }
-  const rebase = () => {
-    startTime = performance.now()
-    startFrame = frame
+  /** 時計を、位置 `at`（小数のコマでもよい）が今になるように合わせ直す。 */
+  const rebase = (at = frame) => {
+    startFrame = Math.floor(at)
+    startTime = performance.now() - ((at - startFrame) / (rate * fps)) * 1000
     loopCount = 0
   }
   // 待てる（`whenReady` がある）音だけを待つ
@@ -414,6 +426,12 @@ export function createPlayer<P>(
       throw e
     }
     raf = requestAnimationFrame(tick)
+  }
+
+  /** 次の props でも同じに鳴るなら、今の音（鳴っている途中ならそのまま鳴らし続ける）。読めなかった音があれば作り直す。 */
+  const keptAudio = (next: P): BrowserAudio | undefined => {
+    if (!audio || typeof audioOpt === 'function' || audio.failures.length) return undefined
+    return sameAudioTracks(audioTracks(comp, curProps), audioTracks(comp, next)) ? audio : undefined
   }
 
   return {
@@ -494,57 +512,77 @@ export function createPlayer<P>(
         void stale.dispose()
       }
       const nextDuration = compositionMeta(comp, next).durationInFrames
-      const nextFrame = Math.min(frame, Math.max(0, nextDuration - 1))
+      // 待つ間も時計は進み、人は頭出し・一時停止する。位置は覚えず、使うたびに読む
+      const position = () => Math.min(Math.round(clockFrame()), Math.max(0, nextDuration - 1))
+      const superseded = () => destroyed || token !== propsToken
       // 差し替えた期間も、新しい音が今の位置でそろうまで遠い素材を待たせる（開いた直後の差し替えで外れないように）
       let holdUntil!: (until: unknown) => void
       const s = createSession(next, audioOpt ? new Promise<unknown>((resolve) => (holdUntil = resolve)) : undefined)
       pendingSession = s
-      s.loader.focus(nextFrame)
-      await s.loader.whenSettled(nextFrame)
-      if (destroyed || token !== propsToken) {
+      // 読む間に今の位置が素材のまだ無い所へ進んだら、そこもそろえてから替える
+      for (;;) {
+        const at = position()
+        s.loader.focus(at)
+        await s.loader.whenSettled(at)
+        if (superseded()) {
+          await s.dispose()
+          return
+        }
+        if (!s.loader.settled(at) || s.loader.settled(position())) break
+      }
+      // 先に今のコマの動画・3D を用意しておく（差し替えた直後の描き直しを短くする）
+      if (s.loader.needsPrepare) await prepareFrame(comp, next, position(), s.loader, drawOptions()).catch(() => {})
+      if (superseded()) {
         await s.dispose()
         return
       }
-      if (s.loader.needsPrepare) await prepareFrame(comp, next, nextFrame, s.loader, drawOptions()).catch(() => {})
-      if (destroyed || token !== propsToken) {
+      const au = await (async () => keptAudio(next) ?? loadAudio(next, s.controller.signal))().catch(() => undefined)
+      if (superseded()) {
+        if (au !== audio) au?.stop()
         await s.dispose()
         return
       }
-      const au = await loadAudio(next, s.controller.signal).catch(() => undefined)
-      if (destroyed || token !== propsToken) {
-        au?.stop()
-        await s.dispose()
-        return
-      }
-      holdUntil?.(au?.whenReady?.(nextFrame))
+      holdUntil?.(au?.whenReady?.(position()))
+      // ここから先は待たない。今の位置は、前の尺で読んでから差し替える
+      const now = clockFrame()
+      const sameAudio = au !== undefined && au === audio
+      const sameDuration = nextDuration === duration
       const prev = session
       const prevAudio = audio
       pendingSession = undefined
       session = s
       assets = s.loader
       audio = au
+      if (!sameAudio) audioController = s.controller
       curProps = next
       duration = nextDuration
       fps = comp.fps
-      frame = nextFrame
+      // 新しい尺の外にいたら最後のコマ。中なら、時計の小数の位置も保つ
+      const at = now < duration ? now : lastFrame()
+      frame = clockOn ? Math.min(Math.round(at), lastFrame()) : clamp(frame)
       audioListed = true
       markAudioListed()
       if (playbackScale === 1) applySize(comp.width, comp.height)
       watch(s)
       prev?.stopWatching()
-      prevAudio?.stop()
-      if (clockOn) {
-        rebase()
-        if (rate === 1) audio?.start(frame)
-      } else {
+      if (!sameAudio) prevAudio?.stop()
+      if (!clockOn) {
         audio?.seek(frame)
+      } else if (!sameAudio || !sameDuration) {
+        // 音も尺も同じなら、時計にも鳴っている音にも触らない
+        rebase(at)
+        // 同じ音が同じ位置で鳴り続けられるなら、鳴らし直さない
+        if (rate === 1 && (!sameAudio || at !== now)) audio?.start(at)
       }
-      drawToken++
-      preparing = false
-      drawNow(frame, curProps, assets)
+      // 動画は、用意したコマから時計が先へ進んでいることがある。今のコマを合わせてから描く（それまで前の絵のまま）
+      const drawn = draw(true, true)
       if (holding) holdForAudio() // 差し替わった音がそろうのを待ち直す
       // 前の期間を手放し終えてから返す（次の setProps が同じ素材を読み直さずに済むように）
       if (prev) await prev.dispose()
+      await drawn?.catch((e: unknown) => {
+        rejectFirstDraw(e)
+        throw e
+      })
     },
     on(event, fn) {
       listeners[event].add(fn)
@@ -556,9 +594,11 @@ export function createPlayer<P>(
       if (destroyed) return
       destroyed = true
       wantPlay = false
+      resolveFirstDraw() // 描く前にやめても ready は解決する
       stopClock()
       audio?.stop()
       audio = undefined
+      audioController?.abort()
       audioCache.clear()
       if (ownedAudioCtx) {
         void ownedAudioCtx.close().catch(() => {})
